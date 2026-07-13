@@ -87,3 +87,22 @@ test("hashArgs is stable for identical args and differs for different args", () 
   assert.equal(a, b)
   assert.notEqual(a, c)
 })
+
+test("cached total stays correct after a dangling index entry is dropped", async () => {
+  const root = await freshRoot()
+  const store = new ColdStore(root)
+  await store.put("a", "read", "h1", "0123456789", "/tmp/a.txt") // 10 bytes
+  // Simulate disk/index divergence: delete the block file directly,
+  // bypassing the store's own API, the way an external process or a
+  // partial write could.
+  await fs.rm(path.join(root, "blocks", "a.json"))
+  const missing = await store.get("a") // triggers the dangling-entry path
+  assert.equal(missing, undefined)
+  // The regression this guards against: caching the total incrementally
+  // means a naive delete-without-decrement would leave totalBytes stuck
+  // at 10 forever, even though the block is gone. Confirm it's actually
+  // back to 0, not just that get() returned undefined.
+  const stats = await store.stats()
+  assert.equal(stats.totalBytes, 0)
+  assert.equal(stats.blocks, 0)
+})

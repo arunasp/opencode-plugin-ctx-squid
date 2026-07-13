@@ -33,6 +33,11 @@ export class ColdStore {
   private readonly capBytes: number
   private index: Index = {}
   private loaded = false
+  // Cached running total, maintained incrementally rather than recomputed
+  // via a full reduce on every put/evict — O(1) per update instead of
+  // O(n) per call, matters once the store holds more than a handful of
+  // blocks.
+  private cachedTotalBytes = 0
 
   constructor(root: string, capBytes = 100 * 1024 * 1024 /* Squid cache_dir default: 100 MB */) {
     this.root = root
@@ -48,6 +53,10 @@ export class ColdStore {
     } catch {
       this.index = {}
     }
+    // One unavoidable O(n) pass at load time to seed the running total;
+    // every put/evict after this stays O(1) by adjusting it incrementally
+    // instead of re-summing the whole index each time.
+    this.cachedTotalBytes = Object.values(this.index).reduce((sum, m) => sum + m.bytes, 0)
     this.loaded = true
   }
 
@@ -59,15 +68,11 @@ export class ColdStore {
     return path.join(this.root, BLOCKS_DIR, `${id}.json`)
   }
 
-  private totalBytes(): number {
-    return Object.values(this.index).reduce((sum, m) => sum + m.bytes, 0)
-  }
-
   // Evict least-recently-recalled blocks until under cap.
   // Stale blocks are always evicted first, regardless of recency —
   // a stale block is known-wrong, not just old.
   private async evictToFit(incomingBytes: number) {
-    let total = this.totalBytes() + incomingBytes
+    let total = this.cachedTotalBytes + incomingBytes
     if (total <= this.capBytes) return
 
     const entries = Object.values(this.index).sort((a, b) => {
@@ -79,6 +84,7 @@ export class ColdStore {
       if (total <= this.capBytes) break
       await fs.rm(this.blockFile(entry.id), { force: true })
       total -= entry.bytes
+      this.cachedTotalBytes -= entry.bytes
       delete this.index[entry.id]
     }
     await this.persistIndex()
@@ -104,6 +110,7 @@ export class ColdStore {
       bytes,
       stale: false,
     }
+    this.cachedTotalBytes += bytes
     await this.persistIndex()
   }
 
@@ -118,6 +125,9 @@ export class ColdStore {
       return content
     } catch {
       // Index says it exists, disk disagrees — drop the dangling entry.
+      // Must decrement the cached total here too, or it silently drifts
+      // out of sync with reality every time this path fires.
+      this.cachedTotalBytes -= meta.bytes
       delete this.index[id]
       await this.persistIndex()
       return undefined
@@ -156,7 +166,7 @@ export class ColdStore {
     const values = Object.values(this.index)
     return {
       blocks: values.length,
-      totalBytes: this.totalBytes(),
+      totalBytes: this.cachedTotalBytes,
       capBytes: this.capBytes,
       staleBlocks: values.filter((m) => m.stale).length,
     }
