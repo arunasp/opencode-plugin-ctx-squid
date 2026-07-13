@@ -1,0 +1,21 @@
+{
+  // Master switch.
+  "enabled": true,
+
+  // Cold-store cap in bytes. Squid's own cache_dir default is 100 MB —
+  // deliberately conservative out of the box. Raise once real usage data
+  // shows the working set is bigger.
+  "capBytes": 104857600,
+
+  // Tools eligible for read-dedup + cold-storage. Extend cautiously:
+  // anything added here must be safe to short-circuit on an identical
+  // repeat call (i.e. genuinely side-effect-free).
+  "dedupReadTools": ["read", "grep"],
+
+  // Tools whose completion should mark cold blocks referencing the same
+  // filePath as stale.
+  "writeTools": ["write", "edit", "apply_patch"],
+
+  // Per-call tool-output tally, surfaced via the ctx_status tool.
+  "tallyLogEnabled": true
+}
