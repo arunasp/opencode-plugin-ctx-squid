@@ -1,55 +1,116 @@
-# COMPACTION-FIRST.md
+# COMPACTION-FIRST.md (opencode-ctx-squid)
 
-**Scope note:** this is *not* a copy of Axiom's
-`COMPACTION-FIRST-AGENT-INSTRUCTIONS.md`. That document's full text isn't
-available here — what exists is a past analysis of its structure (Phase 1
-→ Phase 2 → Phase 3, plus a proposed Phase 0), not a verbatim copy, and
-reconstructing the original from that analysis would risk asserting
-content it never actually contained. This document adapts the same
-*pattern* specifically for work on `opencode-ctx-squid`, and should be
-treated as this repo's own artifact, not Axiom's.
+**Provenance:** adapted from Arunas's `COMPACTION-FIRST-AGENT-INSTRUCTIONS.md`
+(Axiom, 2026-07-04), which the earlier version of this file in this repo
+had reconstructed from memory rather than the actual text — that
+reconstruction has been replaced with a real adaptation of the original
+document, provided in full on 2026-07-14.
 
-## The pattern
+## Purpose
 
-**Phase 0 — Enumeration.** Before any probe/tool call, enumerate what
-actually needs checking — as an explicit list, not reactively as gaps get
-noticed mid-task. For this repo specifically: before touching
-`store.ts`/`ctx-squid.ts`, enumerate which of the existing 8 tests in
-`tests/store.test.ts` cover the code path about to change, and which
-don't. "I haven't checked this path" is a Phase 0 output, not a reason to
-defer.
+For any change to this repo — a plugin edit, a config change, a new
+tool — minimize model judgment calls by pushing everything deterministic
+into local scripted verification first. The model (Claude, or whoever's
+working on this repo) gets invoked once, at the end, on the fully
+compacted output of that verification. Not once per file touched, not
+once per line of reasoning.
 
-**Phase 1 — Local deterministic tooling.** Prefer grep/read/test-run over
-a model call wherever the answer already exists in structured local
-data. Concretely for this repo: `node --experimental-strip-types --test
-tests/store.test.ts` is the standing local-tooling substrate — a change's
-correctness claim should be backed by this command's actual output, not
-by re-reading the diff and reasoning about whether it looks right.
+## Core Rule
 
-**Phase 2 — Compaction.** Reduce Phase 1's output to a bounded artifact
-before making any judgment call. For this repo: a bare pass/fail count
-(`# pass 8 / # fail 0`) plus which specific test(s) changed, not the full
-test framework output pasted verbatim.
+> **Do the work first. Ask the model last.**
 
-**Phase 3 — Single model call.** One judgment call over the compacted
-Phase 2 artifact — did this change actually work — rather than an LLM
-call per intermediate step.
+For this repo specifically, "the work" almost always means: **run
+`node --experimental-strip-types --test tests/store.test.ts`.** That's
+the local deterministic substrate every change here should be verified
+against before any claim about correctness gets made. Not:
 
-## Why this repo is a live example of the pattern, not just a description of it
+```
+[edit code] → [reason about whether it looks right] → [claim it works]
+```
 
-The `cachedTotalBytes` optimization is the concrete case: Phase 0 should
-have enumerated "does any existing test cover the dangling-entry deletion
-path" *before* the change — it didn't, and the gap only surfaced because
-Phase 1 (re-running the actual test suite) was still done as a discipline
-regardless. The fix — adding a test that specifically exercises disk/index
-divergence — is Phase 0 applied retroactively: enumerate the untested
-path, then close it, rather than trusting that "8/8 passing" on the old
-suite meant the new code was correct.
+But:
+
+```
+[edit code] → [run the actual test suite] → [compact: pass/fail count + which tests] → [one judgment call: does this change actually work]
+```
+
+## Workflow Structure, applied to this repo
+
+### 1. Local Tooling Phase (no model calls)
+
+- Run the test suite: `node --experimental-strip-types --test tests/store.test.ts`.
+- Diff what changed: which function, which test(s) exercise that function.
+- Check test *coverage* of the change, not just pass/fail — does an
+  existing test actually exercise the modified code path, or does
+  "8/8 passing" just mean nothing broke that was already covered?
+
+### 2. Compaction Phase (no model calls)
+
+Reduce to the smallest bounded artifact that still contains what's
+needed to judge the change:
+
+- Pass/fail count (`# pass 8 / # fail 0`), not the full test runner output.
+- Which specific test(s) are new or changed, and which code path each one
+  actually exercises — not a general "tests still pass" claim.
+- If a code path was touched with *no* corresponding test coverage, that
+  gap is itself the compacted artifact — not something to paper over with
+  "should be fine."
+
+### 3. Single Model Call Phase
+
+Only now: given the compacted pass/fail + coverage artifact, judge
+whether the change is actually correct — and if a gap was found, decide
+whether it needs a new test before the change is considered done, not
+after.
+
+### 4. Output Phase
+
+Commit, with a message that states what the compacted artifact actually
+showed (test count before/after, what specifically got covered) — not a
+narrative description of intent.
+
+## Why this repo is a live example, not just a description
+
+The `cachedTotalBytes` optimization is the concrete case on record.
+Phase 1 (re-running the suite) was done — 7/7 passed. But Phase 0-style
+enumeration of *what the change touched* wasn't done first: the dangling-
+entry deletion path in `get()` had no test exercising it, so "7/7 passing"
+didn't actually validate the new decrement logic — it just confirmed
+nothing *already covered* broke. The gap surfaced only because a
+retrospective check ("does any test actually hit this path") was run
+afterward, producing an 8th test that specifically does. That retrospective
+check is what Phase 1/2 should catch *before* a change is called done, not
+after.
+
+## When it's OK to break this
+
+- **Genuine judgment call with no local-tooling substitute** — e.g.
+  deciding whether a design tradeoff (LRU vs. GDSF, 100 MB vs. some other
+  cap) is right. No test suite answers that; it's reasoning, not
+  verification, and belongs in a single model call, not zero.
+- **The compacted artifact would lose signal a full test-runner trace
+  actually needed** — widen it rather than lossy-summarize, but still aim
+  for one pass through, not a call per line of output.
+
+If skipping local verification for a given change, say explicitly why
+`node --experimental-strip-types --test tests/store.test.ts` couldn't
+answer the question — don't skip it by default.
+
+## Practical checklist before claiming a change works
+
+1. Did I run the actual test suite, not just read the diff and reason
+   about it? → if not, do that first.
+2. Does an existing test actually exercise the changed path, or only
+   adjacent ones? → if only adjacent, that's a coverage gap, not a pass.
+3. Is what's left a genuine judgment call (design tradeoff, correctness
+   argument a test can't express)? → that's the one model call this
+   change needs.
+4. If not #3, there's no judgment call left to make — the test output
+   already answered it.
 
 ## Applies to
 
-Any future change to `.opencode/plugins/*.ts` or `.opencode/plugins/lib/*.ts`
-in this repo. Test-harness fixture files (`src/*.ts` in
-`ctx-squid-test-harness`) are static test data, not covered — no
-compaction-first claim is being made about fixture content itself, only
-about changes to the plugin logic that fixture data exercises.
+Any change to `.opencode/plugins/*.ts` or `.opencode/plugins/lib/*.ts`.
+Test-harness fixture files (`src/*.ts` in `ctx-squid-test-harness`) are
+static test data, not covered — no compaction-first claim applies to
+fixture content itself, only to plugin logic changes the fixtures exercise.
