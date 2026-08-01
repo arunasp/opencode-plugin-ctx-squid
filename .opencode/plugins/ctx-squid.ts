@@ -100,16 +100,17 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
   // (see lib/store.ts), so a global key here would let one session's
   // cache entry get read (and wrongly deleted-on-miss) by another.
   const seenReads = new Map<string, { id: string; path?: string }>()
-  // Best-effort "most recently active" sessionID, for the one hook that
-  // has no sessionID of its own — see the messages.transform block below.
-  let mostRecentSessionID: string | undefined
-  // Most-recently-observed model context.limit, keyed by session. Used by
-  // the compression budget gate. experimental.chat.messages.transform
-  // receives no sessionID (confirmed via @opencode-ai/plugin's own type
-  // signature — input: {}), so this is a best-effort process-wide cache
-  // from chat.params rather than a precise per-call lookup; correct for
-  // the common single-active-session case, imprecise if multiple sessions
-  // on different models run concurrently in the same opencode process.
+  // Model context.limit per session, from chat.params (which does carry
+  // a real sessionID). experimental.chat.messages.transform itself gets
+  // none (confirmed via @opencode-ai/plugin's own type — input: {}), but
+  // every message in its own output.messages carries a real, authoritative
+  // sessionID on message.info — the same field real UserMessage/
+  // AssistantMessage types declare, confirmed via the published SDK types
+  // and via how Opencode-DCP (a mature, real, unrelated plugin solving
+  // this exact problem) derives its own current session: reading
+  // lastUserMessage.info.sessionID off the messages array itself, not
+  // relying on any hook-input field. Used below instead of a
+  // best-effort/most-recent guess.
   const modelLimitBySession = new Map<string, number>()
   const modelRefBySession = new Map<string, { providerID: string; modelID: string }>()
   const compactionInFlight = new Set<string>()
@@ -127,7 +128,6 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
       if (input.model?.providerID && input.model?.id) {
         modelRefBySession.set(input.sessionID, { providerID: input.model.providerID, modelID: input.model.id })
       }
-      mostRecentSessionID = input.sessionID
     },
 
     "experimental.session.compacting": async (_input, output) => {
@@ -141,7 +141,11 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
       const total = msgs.length
       if (total <= config.compressRecentTurns) return
 
-      const limit = [...modelLimitBySession.values()].pop() ?? DEFAULT_CONTEXT_LIMIT
+      // Real, exact sessionID for this call — every message carries its
+      // own on .info.sessionID, so no guessing needed despite the hook
+      // itself receiving none.
+      const sessionID = msgs[total - 1]?.info.sessionID
+      const limit = (sessionID ? modelLimitBySession.get(sessionID) : undefined) ?? DEFAULT_CONTEXT_LIMIT
 
       let estTokens = 0
       for (const m of msgs) {
@@ -182,17 +186,12 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
             // actually recover verbatim — dedupReadTools results are
             // unconditionally cold-stored under `${tool}-${callID}`
             // (see tool.execute.after below), so this id lookup is exact
-            // once we know which session's pointer table to check. This
-            // hook gets no sessionID of its own (confirmed via
-            // @opencode-ai/plugin's own type — input: {}), so it falls
-            // back to the most-recently-observed one from chat.params;
-            // if that's unset, treat as non-recoverable (safe default —
-            // lite-only, never lossy on an unconfirmed guess).
+            // — sessionID here is the real one derived above, not a guess.
             const blockID = `${p.tool}-${p.callID}`
             const recoverable =
               config.dedupReadTools.includes(p.tool) &&
-              mostRecentSessionID !== undefined &&
-              (await store.has(mostRecentSessionID, blockID))
+              sessionID !== undefined &&
+              (await store.has(sessionID, blockID))
             p.state.output = recoverable
               ? `${cavemanCompress(truncated)}\n[compressed by ctx-squid — full output: ctx_recall({id:"${blockID}"})]`
               : liteCompress(truncated)
