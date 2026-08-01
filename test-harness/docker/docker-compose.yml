@@ -25,6 +25,15 @@ services:
       # Auth persisted across container restarts without living on the
       # image or in this repo. Gitignored.
       - ./auth-data:/root/.local/share/opencode
+      # Opt-in, empty by default (same pattern opencode-model-eval's own
+      # OPENCODE_GLOBAL_CONFIG uses) — set OPENCODE_TEST_CONFIG to mount
+      # a config here without touching any real one. opencode.test.json
+      # + auth.json.mock-example (copy the latter into auth-data/auth.json
+      # to use it) give you two synthetic providers — one no-auth
+      # (mirrors real local/ollama), one auth-required (mirrors real
+      # nvidia-ds4pro) — with zero real credentials involved:
+      #   OPENCODE_TEST_CONFIG=./opencode.test.json docker compose run --rm opencode
+      - ${OPENCODE_TEST_CONFIG:-}:/root/.config/opencode/opencode.json:ro
     env_file:
       # Copy docker/.env.example to docker/.env and fill in real values.
       # docker/.env is gitignored — never commit it.
@@ -54,6 +63,9 @@ services:
     volumes:
       - ../captures:/workspace/captures
       - ./auth-data:/root/.local/share/opencode
+      # Same opt-in test-config mount as the interactive `opencode`
+      # service above — see its comment for usage.
+      - ${OPENCODE_TEST_CONFIG:-}:/root/.config/opencode/opencode.json:ro
     env_file:
       - ./.env
     healthcheck:

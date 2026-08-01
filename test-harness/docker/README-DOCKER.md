@@ -90,6 +90,38 @@ the environment this was built in — typechecked and reviewed against the
 real published `@opencode-ai/sdk` type definitions for the request/
 response shapes, not live-tested end to end.
 
+## Testing without real credentials
+
+`docker/opencode.test.json` + `docker/auth.json.mock-example` are a
+synthetic config/auth pair — schema-verified against opencode's real,
+currently-active config code (`ConfigV1.Info`) and real auth code
+(`packages/opencode/src/auth/index.ts`'s `Api` type), not guessed. Two
+custom providers, mirroring the real shape in Axiom's actual global
+config exactly: `mock-local` (no auth needed, like real `local/ollama`)
+and `mock-cloud` (auth-required, like real `nvidia-ds4pro`) — so code
+paths for both get exercised without any real credentials anywhere.
+
+Real cloud providers/models (`opencode/*`, `openrouter/*`, etc.) are
+deliberately NOT declared here — those are fetched live from
+`https://models.opencode.ai` and cached under `~/.cache/opencode/models.json`
+(confirmed via `packages/core/src/models-dev.ts`), not something you
+hand-author into a config file. `provider` blocks — real or this
+synthetic one — are only ever for custom/override providers.
+
+```bash
+cp docker/auth.json.mock-example docker/auth-data/auth.json
+OPENCODE_TEST_CONFIG=./opencode.test.json docker compose run --rm opencode
+```
+
+Note: `mock-cloud`/`mock-local` point at `http://mock:8081/v1`, which
+doesn't exist yet — nothing currently serves that endpoint, so a real
+request against either model will fail to connect. This is real,
+schema-correct configuration/auth plumbing to build and test against
+(select-model.ts, run-session.ts, opencode's own config loading), not
+yet a working mock model server — that would be the natural next piece
+if actually running a full session against a fake model is needed, not
+built this pass.
+
 ## What's mounted at runtime either way, and why
 
 - `../captures` → `/workspace/captures` — the one thing that must survive

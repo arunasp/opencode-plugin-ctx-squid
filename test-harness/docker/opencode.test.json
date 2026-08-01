@@ -1,0 +1,44 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "mock-local": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Mock Local (test-harness, no auth needed)",
+      "options": {
+        "baseURL": "http://mock:8081/v1"
+      },
+      "models": {
+        "mock-small": {
+          "name": "Mock Small (test-harness)",
+          "limit": {
+            "context": 32000,
+            "output": 4096
+          }
+        }
+      }
+    },
+    "mock-cloud": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Mock Cloud (test-harness, auth-required)",
+      "api": "http://mock:8081/v1",
+      "options": {
+        "baseURL": "http://mock:8081/v1"
+      },
+      "models": {
+        "mock-large": {
+          "name": "Mock Large (test-harness)",
+          "reasoning": true,
+          "tool_call": true,
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          },
+          "cost": {
+            "input": 0.5,
+            "output": 2
+          }
+        }
+      }
+    }
+  }
+}
