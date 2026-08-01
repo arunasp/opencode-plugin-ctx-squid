@@ -1,0 +1,8 @@
+[
+  "Read src/logging.ts and summarize what it does.",
+  "Read src/logging.ts again, exact same file, and tell me the value of LOG_BATCH_WINDOW_MS.",
+  "Read src/config.ts, then change pruneProtectTokens to 45000.",
+  "Now read src/config.ts again and confirm the current value of pruneProtectTokens.",
+  "Run ctx_status.",
+  "Search ctx-squid for anything related to \"logging\"."
+]

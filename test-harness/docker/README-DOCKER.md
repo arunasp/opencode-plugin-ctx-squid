@@ -1,18 +1,17 @@
 # Running the ctx-squid test harness in Docker
 
-# Running the ctx-squid test harness in Docker
-
 Two layers, on purpose, matching the actual distinction:
 
 1. **Static base** — `ghcr.io/anomalyco/opencode`, opencode's official
    image. Pulled, never modified.
 2. **Custom build** — `docker/Dockerfile` extends that base and `COPY`s
-   the harness (`.opencode/`, `src/`, `TESTPLAN.md`, `capture.sh`) into
-   `/workspace` at build time. This is what makes `docker compose build`
-   produce a real, versioned artifact — the plugin under test is *part
-   of the image*, not something injected at container-start via a bind
-   mount. Running `docker compose run` twice without touching the host
-   filesystem runs the exact same thing both times.
+   the harness (`.opencode/`, `src/`, `scripts/`, `TESTPLAN.md`,
+   `capture.sh`) into `/workspace` at build time. This is what makes
+   `docker compose build` produce a real, versioned artifact — the
+   plugin under test is *part of the image*, not something injected at
+   container-start via a bind mount. Running `docker compose run` twice
+   without touching the host filesystem runs the exact same thing both
+   times.
 
 ## Two ways to run it
 
@@ -42,6 +41,54 @@ immediately without a rebuild — useful while actively changing the
 plugin, but at that point you're testing host state again, not the built
 image. Don't use this mode for a final pass you intend to treat as a
 result; switch back to mode A for that.
+
+### C. Scripted, multi-session (`server` + `client`)
+
+Mirrors `opencode-model-eval`'s own `server`/`eval` split — an
+`opencode serve` container, driven over HTTP by a script instead of an
+attached interactive TUI. This is the only mode that can actually
+exercise ctx-squid's multi-session isolation (see the two-tier store
+rewrite in the main repo's `README.md`), since that requires two genuinely
+independent sessions against one server process — an attached TUI is
+always exactly one session.
+
+```bash
+cd docker
+docker compose build
+docker compose up -d server
+
+# Pick a model — reuses the ported opencode-model-eval discovery logic:
+node --experimental-strip-types ../scripts/select-model.ts
+# -> prints e.g. deepseek/deepseek-v4-pro; split on the slash below.
+
+OPENCODE_MODEL_PROVIDER=deepseek OPENCODE_MODEL_ID=deepseek-v4-pro \
+  docker compose run --rm client
+
+# Run it again (or concurrently, in another terminal) to get a second,
+# independent session against the same server — this is the actual
+# multi-session isolation test:
+OPENCODE_MODEL_PROVIDER=deepseek OPENCODE_MODEL_ID=deepseek-v4-pro \
+  docker compose run --rm client
+```
+
+Each `client` run creates its own session, sends the six-step
+`TESTPLAN.md` sequence (`scripts/testplan-prompts.json`) as separate
+messages, and prints the responses plus its session ID at the end — pass
+a different `--prompts` file to `scripts/run-session.ts` (edit the
+compose service's `command:` or invoke it directly) for a different
+sequence, e.g. one designed specifically to probe cross-session isolation
+(read the same file from two sessions, confirm each session's own
+`ctx_status`/`ctx_search` only shows its own pointers).
+
+`server`'s healthcheck (`wget` against `/session`) was not independently
+verified against this image's actual contents — if it's missing `wget`,
+swap the healthcheck command for whatever the image has; the check
+itself (hit `/session` on port 4096) is what matters.
+
+Not yet run against a real docker daemon or a real opencode server in
+the environment this was built in — typechecked and reviewed against the
+real published `@opencode-ai/sdk` type definitions for the request/
+response shapes, not live-tested end to end.
 
 ## What's mounted at runtime either way, and why
 

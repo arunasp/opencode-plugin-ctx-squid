@@ -38,11 +38,14 @@ resource "docker_image" "ctx_squid" {
   # Terraform has no way to know the build inputs changed, since the
   # image name/tag alone doesn't.
   triggers = {
-    dockerfile_sha1 = filesha1("${path.module}/../Dockerfile")
-    plugin_sha1     = filesha1("${path.module}/../../.opencode/plugins/ctx-squid.ts")
-    store_sha1      = filesha1("${path.module}/../../.opencode/plugins/lib/store.ts")
-    estimate_sha1   = filesha1("${path.module}/../../.opencode/plugins/lib/estimate.ts")
-    config_sha1     = filesha1("${path.module}/../../.opencode/ctx-squid.jsonc")
+    dockerfile_sha1   = filesha1("${path.module}/../Dockerfile")
+    plugin_sha1       = filesha1("${path.module}/../../.opencode/plugins/ctx-squid.ts")
+    store_sha1        = filesha1("${path.module}/../../.opencode/plugins/lib/store.ts")
+    estimate_sha1     = filesha1("${path.module}/../../.opencode/plugins/lib/estimate.ts")
+    compress_sha1     = filesha1("${path.module}/../../.opencode/plugins/lib/compress.ts")
+    config_sha1       = filesha1("${path.module}/../../.opencode/ctx-squid.jsonc")
+    select_model_sha1 = filesha1("${path.module}/../../scripts/select-model.ts")
+    run_session_sha1  = filesha1("${path.module}/../../scripts/run-session.ts")
   }
 }
 

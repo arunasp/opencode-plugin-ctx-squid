@@ -13,6 +13,7 @@ WORKDIR /workspace
 # filesystem at the moment.
 COPY .opencode/ .opencode/
 COPY src/ src/
+COPY scripts/ scripts/
 COPY TESTPLAN.md capture.sh ./
 
 # capture.sh needs to be executable inside the image too — tar preserves

@@ -6,6 +6,8 @@
 # Usage: see docker/README-DOCKER.md
 
 services:
+  # Interactive TESTPLAN.md session — a human types the prompts, attached
+  # via docker compose run -it. Unchanged from before.
   opencode:
     build:
       context: ..
@@ -27,3 +29,75 @@ services:
       # Copy docker/.env.example to docker/.env and fill in real values.
       # docker/.env is gitignored — never commit it.
       - ./.env
+
+  # `opencode serve` — same image, plugin baked in the same way. Exists
+  # so scripts/run-session.ts (or several concurrent runs of it) can
+  # drive real, independent sessions against ONE server process over
+  # HTTP — the only way to actually exercise ctx-squid's multi-session
+  # isolation (see the two-tier store rewrite), which a single attached
+  # interactive TUI session can't do on its own. Mirrors
+  # opencode-model-eval's own server/eval split.
+  server:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: ctx-squid-test:latest
+    command: ["serve"]
+    working_dir: /workspace
+    ports:
+      # 49607: continuing the numbering opencode-model-eval already
+      # established (49604 Terraform, 49605 Compose, 49606
+      # git-workspace) to avoid colliding with either of those or
+      # Axiom's own separate opencode serve instance, if all are ever
+      # run on the same host at once.
+      - "${OPENCODE_SERVE_PORT:-49607}:4096"
+    volumes:
+      - ../captures:/workspace/captures
+      - ./auth-data:/root/.local/share/opencode
+    env_file:
+      - ./.env
+    healthcheck:
+      # NOT independently verified against this base image's actual
+      # contents (ghcr.io/anomalyco/opencode, unlike
+      # opencode-model-eval's own harness image, isn't in reach of this
+      # sandbox's network allowlist to inspect, and this Dockerfile
+      # doesn't apt-install anything of its own) — wget is a reasonably
+      # common minimal-image default, but if it's absent here, swap for
+      # whatever the image actually has. What matters is hitting
+      # /session on port 4096, not the specific tool.
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:4096/session"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  # Scriptable client — runs scripts/run-session.ts against `server`
+  # over the docker network. Invoke twice (in two terminals, or
+  # concurrently) to exercise multi-session isolation for real; each
+  # invocation creates its own independent session.
+  #
+  # Usage:
+  #   OPENCODE_MODEL_PROVIDER=... OPENCODE_MODEL_ID=... \
+  #     docker compose run --rm client
+  client:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: ctx-squid-test:latest
+    working_dir: /workspace
+    depends_on:
+      server:
+        condition: service_healthy
+    environment:
+      OPENCODE_MODEL_PROVIDER: ${OPENCODE_MODEL_PROVIDER:-}
+      OPENCODE_MODEL_ID: ${OPENCODE_MODEL_ID:-}
+    entrypoint: ["node", "--experimental-strip-types", "scripts/run-session.ts"]
+    command:
+      - "--server"
+      - "http://server:4096"
+      - "--provider"
+      - "${OPENCODE_MODEL_PROVIDER:?set OPENCODE_MODEL_PROVIDER, e.g. via select-model.ts}"
+      - "--model"
+      - "${OPENCODE_MODEL_ID:?set OPENCODE_MODEL_ID, e.g. via select-model.ts}"
+      - "--prompts"
+      - "scripts/testplan-prompts.json"
