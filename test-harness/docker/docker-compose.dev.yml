@@ -1,0 +1,17 @@
+# Overlay for iterating on the plugin without rebuilding the image each
+# time. The base docker-compose.yml bakes the harness in on purpose (see
+# its comments); this file adds a bind mount on top that shadows the
+# baked-in copy with whatever's currently on the host — useful while
+# actively editing .opencode/plugins/*.ts, useless (and misleading) once
+# you actually want to verify the built artifact matches what's committed.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml run --rm opencode
+
+services:
+  opencode:
+    volumes:
+      - ../.opencode:/workspace/.opencode
+      - ../src:/workspace/src
+      - ../TESTPLAN.md:/workspace/TESTPLAN.md
+      - ../capture.sh:/workspace/capture.sh

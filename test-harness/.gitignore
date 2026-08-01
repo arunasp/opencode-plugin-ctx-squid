@@ -1,0 +1,10 @@
+.opencode/ctx-squid-store/
+captures/*
+!captures/.gitkeep
+docker/.env
+docker/auth-data/*
+!docker/auth-data/.gitkeep
+docker/terraform/.terraform/
+docker/terraform/terraform.tfstate
+docker/terraform/terraform.tfstate.backup
+docker/terraform/terraform.tfvars

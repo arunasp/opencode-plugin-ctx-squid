@@ -1,0 +1,29 @@
+# Isolated ctx-squid test run: official opencode image as the static
+# base, this project's own Dockerfile builds a custom layer on top that
+# bakes in the harness. See docker/README-DOCKER.md for the full
+# rationale and the bind-mount alternative for live iteration.
+#
+# Usage: see docker/README-DOCKER.md
+
+services:
+  opencode:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: ctx-squid-test:latest
+    stdin_open: true
+    tty: true
+    working_dir: /workspace
+    volumes:
+      # Genuinely runtime state only — NOT the harness itself, which is
+      # baked into the image by the build step above. capture.sh writes
+      # here; without this mount, captures would vanish when the
+      # container is removed.
+      - ../captures:/workspace/captures
+      # Auth persisted across container restarts without living on the
+      # image or in this repo. Gitignored.
+      - ./auth-data:/root/.local/share/opencode
+    env_file:
+      # Copy docker/.env.example to docker/.env and fill in real values.
+      # docker/.env is gitignored — never commit it.
+      - ./.env

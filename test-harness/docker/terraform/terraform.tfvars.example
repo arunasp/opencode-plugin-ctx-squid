@@ -1,0 +1,7 @@
+# Copy to terraform.tfvars and fill in. terraform.tfvars itself is
+# gitignored — never commit real values.
+#
+# Only needed if you're not relying on /connect + the persisted
+# auth-data/ volume.
+
+# opencode_api_key = "sk-..."
