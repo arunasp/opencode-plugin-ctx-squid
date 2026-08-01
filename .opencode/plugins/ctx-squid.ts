@@ -19,6 +19,7 @@ import { tool } from "@opencode-ai/plugin"
 import path from "node:path"
 import { ColdStore } from "./lib/store"
 import { estimateTokens, hashArgs } from "./lib/estimate"
+import { liteCompress, cavemanCompress, isJsonLike, truncateBlock } from "./lib/compress"
 
 type Config = {
   enabled: boolean
@@ -26,6 +27,27 @@ type Config = {
   dedupReadTools: string[]
   writeTools: string[]
   tallyLogEnabled: boolean
+  // Compression layer (experimental.chat.messages.transform-based).
+  compressEnabled: boolean
+  // Don't touch history until estimated tokens exceed this fraction of
+  // the model's real context.limit — keeps prompt-cache prefixes stable
+  // for the common case where a session never gets close to its ceiling.
+  compressTriggerRatio: number
+  compressRecentTurns: number // always verbatim, most-recent N messages
+  compressLiteBandTurns: number // next N messages: lite only, no caveman
+  // L2.5: forced compaction, calling client.session.summarize() directly
+  // instead of waiting on opencode's native isOverflow() auto-trigger
+  // (confirmed unreliable for models lacking limit.input metadata — see
+  // [[nvidia-nim-reliability]]). Off by default: real API cost, and it's
+  // a manual escape hatch (ctx_compact_now tool), not automatic.
+  forcedCompactionEnabled: boolean
+  // experimental.session.compacting prompt hardening: append an
+  // instruction telling the summarizer to preserve structured/JSON-like
+  // state verbatim instead of narrating around it. Directly targets a
+  // real observed failure mode (see [[nvidia-nim-reliability]]): a
+  // compaction summary once dropped a 42-item unresolved-violations
+  // object entirely and inverted a mount-state claim.
+  compactionHardeningEnabled: boolean
 }
 
 const DEFAULT_CONFIG: Config = {
@@ -36,7 +58,20 @@ const DEFAULT_CONFIG: Config = {
   dedupReadTools: ["read", "grep"],
   writeTools: ["write", "edit", "apply_patch"],
   tallyLogEnabled: true,
+  compressEnabled: true,
+  compressTriggerRatio: 0.5,
+  compressRecentTurns: 4,
+  compressLiteBandTurns: 12,
+  forcedCompactionEnabled: false,
+  compactionHardeningEnabled: true,
 }
+
+const DEFAULT_CONTEXT_LIMIT = 128_000 // fallback until chat.params observes a real one
+const COMPACTION_HARDENING_NOTE =
+  "When summarizing, preserve any structured or JSON-like state verbatim " +
+  "(counts, IDs, unresolved-item lists, file/mount paths) rather than " +
+  "paraphrasing it narratively — a dropped or inverted structured claim " +
+  "is a correctness bug, not an acceptable compression loss."
 
 async function loadConfig(directory: string): Promise<Config> {
   try {
@@ -62,12 +97,95 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
   const tally = new Map<string, { tokens: number; calls: number }>()
   // args-hash -> { id, tokens, path } for read-tool dedup, keyed per tool.
   const seenReads = new Map<string, { id: string; path?: string }>()
+  // Most-recently-observed model context.limit, keyed by session. Used by
+  // the compression budget gate. experimental.chat.messages.transform
+  // receives no sessionID (confirmed via @opencode-ai/plugin's own type
+  // signature — input: {}), so this is a best-effort process-wide cache
+  // from chat.params rather than a precise per-call lookup; correct for
+  // the common single-active-session case, imprecise if multiple sessions
+  // on different models run concurrently in the same opencode process.
+  const modelLimitBySession = new Map<string, number>()
+  const modelRefBySession = new Map<string, { providerID: string; modelID: string }>()
+  const compactionInFlight = new Set<string>()
 
   if (!config.enabled) {
     return {}
   }
 
   return {
+    "chat.params": async (input) => {
+      const limit = input.model?.limit?.context
+      if (typeof limit === "number" && limit > 0) {
+        modelLimitBySession.set(input.sessionID, limit)
+      }
+      if (input.model?.providerID && input.model?.id) {
+        modelRefBySession.set(input.sessionID, { providerID: input.model.providerID, modelID: input.model.id })
+      }
+    },
+
+    "experimental.session.compacting": async (_input, output) => {
+      if (!config.compactionHardeningEnabled) return
+      output.context = [...(output.context ?? []), COMPACTION_HARDENING_NOTE]
+    },
+
+    "experimental.chat.messages.transform": async (_input, output) => {
+      if (!config.compressEnabled) return
+      const msgs = output.messages
+      const total = msgs.length
+      if (total <= config.compressRecentTurns) return
+
+      const limit = [...modelLimitBySession.values()].pop() ?? DEFAULT_CONTEXT_LIMIT
+
+      let estTokens = 0
+      for (const m of msgs) {
+        for (const p of m.parts) {
+          if (p.type === "text") estTokens += estimateTokens(p.text)
+          else if (p.type === "tool" && p.state.status === "completed") {
+            estTokens += estimateTokens(p.state.output)
+          }
+        }
+      }
+      // Under budget: leave history untouched — keeps prompt-cache
+      // prefixes stable, which matters given real usage patterns skew
+      // heavily cache-read (see [[opencode-usage]] / usage stats: ~99%
+      // of input tokens were cache reads on the DS4 Pro sessions).
+      if (estTokens < limit * config.compressTriggerRatio) return
+
+      for (const [idx, m] of msgs.entries()) {
+        const distanceFromEnd = total - 1 - idx
+        if (distanceFromEnd < config.compressRecentTurns) continue
+        const lossy = distanceFromEnd >= config.compressRecentTurns + config.compressLiteBandTurns
+
+        for (const p of m.parts) {
+          if (p.type === "text") {
+            // No cold-store backup for free-form text — lite only, ever.
+            // Zero semantic loss, so safe regardless of recoverability.
+            if (!isJsonLike(p.text)) p.text = liteCompress(p.text)
+          } else if (p.type === "tool" && p.state.status === "completed") {
+            const truncated = truncateBlock(p.state.output)
+            if (isJsonLike(truncated)) {
+              p.state.output = truncated
+              continue
+            }
+            if (!lossy) {
+              p.state.output = liteCompress(truncated)
+              continue
+            }
+            // Lossy caveman rewriting only for tool output ctx-squid can
+            // actually recover verbatim — dedupReadTools results are
+            // unconditionally cold-stored under `${tool}-${callID}`
+            // (see tool.execute.after below), so this id lookup is exact,
+            // not a guess.
+            const blockID = `${p.tool}-${p.callID}`
+            const recoverable = config.dedupReadTools.includes(p.tool) && (await store.has(blockID))
+            p.state.output = recoverable
+              ? `${cavemanCompress(truncated)}\n[compressed by ctx-squid — full output: ctx_recall({id:"${blockID}"})]`
+              : liteCompress(truncated)
+          }
+        }
+      }
+    },
+
     "tool.execute.before": async (input, output) => {
       const toolName = input.tool
       if (!config.dedupReadTools.includes(toolName)) return
@@ -172,6 +290,36 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
             .slice(0, 20)
             .map((m) => `${m.id}  tool=${m.tool}  path=${m.path ?? "(n/a)"}  stale=${m.stale}`)
             .join("\n")
+        },
+      }),
+
+      ctx_compact_now: tool({
+        description:
+          "Force session compaction immediately via opencode's own summarizer, instead of " +
+          "waiting for its native auto-trigger (which is unreliable for models missing " +
+          "limit.input metadata). Costs a real API call. Disabled unless " +
+          "forcedCompactionEnabled is set in ctx-squid.jsonc.",
+        args: {},
+        async execute(_args, context) {
+          if (!config.forcedCompactionEnabled) {
+            return "ctx-squid: forcedCompactionEnabled is false in ctx-squid.jsonc — ctx_compact_now is disabled."
+          }
+          const sessionID = context.sessionID
+          if (!sessionID) return "ctx-squid: no sessionID in tool context."
+          if (compactionInFlight.has(sessionID)) {
+            return "ctx-squid: a forced compaction is already in flight for this session."
+          }
+          compactionInFlight.add(sessionID)
+          try {
+            const ref = modelRefBySession.get(sessionID)
+            await client.session.summarize({
+              path: { id: sessionID },
+              ...(ref ? { body: { providerID: ref.providerID, modelID: ref.modelID } } : {}),
+            })
+            return "ctx-squid: forced compaction requested."
+          } finally {
+            compactionInFlight.delete(sessionID)
+          }
         },
       }),
 

@@ -114,6 +114,16 @@ export class ColdStore {
     await this.persistIndex()
   }
 
+  // Existence check only — unlike get(), does not touch lastRecalledAt or
+  // read the block file. Used by callers that need to know "is this
+  // recoverable via ctx_recall" without counting as a recall themselves
+  // (e.g. the compression layer deciding whether lossy rewriting of a
+  // live copy is safe because a verbatim cold copy still exists).
+  async has(id: string): Promise<boolean> {
+    await this.ensureLoaded()
+    return id in this.index
+  }
+
   async get(id: string): Promise<string | undefined> {
     await this.ensureLoaded()
     const meta = this.index[id]

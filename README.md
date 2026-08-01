@@ -30,34 +30,64 @@ any of it.
 - **`ctx_status` tool** — reports store size, block count, stale count,
   and this session's tallied tool-output token estimate.
 
-## What this does NOT do (read before extending)
+## Compression (Layer 2, revised)
 
-The original design for this project assumed a plugin could retroactively
-replace already-executed tool output in the live conversation with a
-placeholder — the "Layer 2 pointerization" step. **That is not currently
-achievable via opencode's plugin API.** Confirmed via
-[anomalyco/opencode#13574](https://github.com/anomalyco/opencode/issues/13574):
-mutations to `output.output` inside a `tool.execute.after` hook are
+The original design assumed a plugin could retroactively replace
+already-executed tool output in the live conversation with a placeholder
+via `tool.execute.after` — that specific path is confirmed dead:
+[anomalyco/opencode#13574](https://github.com/anomalyco/opencode/issues/13574)
+(closed "not planned") — mutations to `output.output` in that hook are
 silently ignored, because the code path that builds what the model
-actually sees reads `result.content`, not `result.output` — the hook's
-type signature exposes a field the runtime doesn't consult.
+actually sees reads `result.content`, not `result.output`.
 
-Practical consequence: this plugin **prevents new duplication** and
-**offers an on-demand alternative** (`ctx_recall`/`ctx_search`) to
-already-run calls, but it cannot reach back and shrink what's already
-sitting in context. That job still belongs entirely to opencode's native
-`/compact` and its pruning pass
-(`packages/opencode/src/session/compaction.ts` — token-threshold pruning
-with `PRUNE_PROTECT`/`PRUNE_MINIMUM`/tail-turn protection) and its separate
-LLM-summarization compaction
-(`packages/core/src/session/compaction.ts` — anchored-summary template).
-Both continue to run unmodified alongside this plugin; nothing here
-disables or replaces them.
+A different hook achieves an equivalent (arguably better) result:
+`experimental.chat.messages.transform` sees and can mutate the *entire*
+session history right before each LLM call. Real-world confirmation this
+mutation actually propagates (not just compiles): third-party plugins
+`Opencode-DCP/opencode-dynamic-context-pruning` and `obra/superpowers`
+both depend on it in production. `ctx-squid.ts` now uses it for:
 
-If `#13574` is fixed upstream, the pointerization step becomes buildable
-and should be added as a new hook implementation in `ctx-squid.ts` — the
-cold store and ID scheme here are already shaped to support it (see
-`lib/store.ts`).
+- **Progressive, budget-gated compression.** Does nothing until estimated
+  session tokens exceed `compressTriggerRatio` of the model's real
+  `limit.context` — keeps prompt-cache prefixes stable for the common
+  case (avoid re-triggering LLM re-reads of unchanged history).
+- **Two tiers, asymmetric by recoverability.** The most recent
+  `compressRecentTurns` messages are always verbatim. Older plain
+  text (user/assistant prose) only ever gets whitespace-level `lite`
+  compression — zero semantic loss, since there's no cold-store backup to
+  fall back on. Older **tool output that ctx-squid already cold-stored**
+  (any `dedupReadTools` result) gets truncated and, past
+  `compressLiteBandTurns`, lossy `caveman` filler-trimming too — safe to
+  be aggressive here specifically because `ctx_recall` can always fetch
+  the untouched original back.
+- **Truncation is universal**, cold-store-backed or not (head+tail kept,
+  noisy middle elided) — the one operation every context-compression
+  plugin in the ecosystem converges on, recoverable or not.
+
+`experimental.session.compacting` is also now used to append a
+compaction-prompt hardening note (`compactionHardeningEnabled`, on by
+default): tells the native LLM-summarizer to preserve structured/JSON-like
+state verbatim rather than narrating around it — a direct response to a
+real observed failure where a compaction summary silently dropped a
+42-item unresolved-violations object and inverted a mount-state claim.
+
+Sibling hook `experimental.chat.system.transform` is confirmed to have
+the *same* mutation-discarded bug as `tool.execute.after` —
+[anomalyco/opencode#17100](https://github.com/anomalyco/opencode/issues/17100)
+(closed "not planned") — so it's deliberately not used here for anything
+load-bearing.
+
+`ctx_compact_now` (new tool, off by default — `forcedCompactionEnabled`)
+calls `client.session.summarize()` directly, bypassing opencode's native
+`isOverflow()` auto-trigger — which is unreliable for models missing
+`limit.input` metadata. Manual escape hatch, real API cost, not automatic.
+
+Both of opencode's own native compaction paths
+(`packages/opencode/src/session/compaction.ts` — token-threshold pruning,
+and `packages/core/src/session/compaction.ts` — anchored-summary
+template) continue to run unmodified alongside all of the above; nothing
+here disables or replaces them, it only shrinks what they see and hardens
+what they produce.
 
 Also not implemented: semantic/embedding search. `ctx_search` is a plain
 keyword lookup over tool name and file path — an inverted index, not a
@@ -78,7 +108,8 @@ your-project/
 │       ├── ctx-squid.ts
 │       └── lib/
 │           ├── store.ts
-│           └── estimate.ts
+│           ├── estimate.ts
+│           └── compress.ts
 ```
 
 opencode loads local plugin files automatically at startup — no
@@ -97,8 +128,8 @@ tar -xzf opencode-ctx-squid.tar.gz -C ~/src/
 cd ~/src/opencode-ctx-squid
 
 # 2. Run the test suite before deploying anything — verify, don't assume
-node --experimental-strip-types --test tests/store.test.ts
-# expect: "# pass 7" / "# fail 0"
+node --experimental-strip-types --test tests/*.test.ts
+# expect: "# pass 14" / "# fail 0"
 
 # 3a. Project-level install (this project only)
 cp -r .opencode /path/to/your-project/
@@ -158,6 +189,12 @@ Edit `.opencode/ctx-squid.jsonc`:
 | `dedupReadTools` | `["read", "grep"]` | Tools eligible for dedup + cold storage — only add tools that are genuinely side-effect-free to re-run |
 | `writeTools` | `["write", "edit", "apply_patch"]` | Tools whose completion triggers staleness tagging |
 | `tallyLogEnabled` | `true` | Per-call token tally, surfaced via `ctx_status` |
+| `compressEnabled` | `true` | Master switch for the messages.transform compression layer |
+| `compressTriggerRatio` | `0.5` | Fraction of the model's real `limit.context` that must be reached before any compression happens |
+| `compressRecentTurns` | `4` | Most-recent N messages, always left verbatim |
+| `compressLiteBandTurns` | `12` | Next N messages after the recent window: lite-only, no lossy caveman trimming |
+| `forcedCompactionEnabled` | `false` | Enables the `ctx_compact_now` tool (real API cost — manual only) |
+| `compactionHardeningEnabled` | `true` | Appends the structured-state-preservation note to opencode's native compaction prompt |
 
 ## Verifying it's active
 
@@ -199,9 +236,19 @@ Modeled directly on Squid's own defaults, not invented fresh:
   add `bash` or other tools with side effects to `dedupReadTools` without
   changing the short-circuit logic — re-running a `bash` command is not
   generally safe to skip based on identical arguments alone.
-- The `tool.execute.after` limitation (`#13574`) should be periodically
-  re-checked against the opencode version in use; if fixed, Stage 2's
-  originally-scoped Layer 2 pointerization becomes addable.
+- `experimental.chat.messages.transform`'s mutation-propagation is
+  confirmed via third-party plugin evidence (DCP, superpowers), not via a
+  live opencode run of *this* plugin — that's still the last real gap
+  before calling the compression layer production-ready. Same caveat
+  applies to `experimental.session.compacting`'s `output.context` field.
+- `modelLimitBySession`/`modelRefBySession` are process-wide best-effort
+  caches (the hook receives no sessionID), not precise per-session
+  lookups — imprecise if multiple sessions on different models run
+  concurrently in one opencode process. See `ctx-squid.ts` comments.
+- `lib/instructions.ts` (AGENTS.md snapshot/recovery) and real
+  provider-reported token counts (vs. the `chars/4` estimate used
+  throughout) remain unbuilt — see project memory for the fuller Stage-2
+  scope this was cut down from.
 
 ## License
 
