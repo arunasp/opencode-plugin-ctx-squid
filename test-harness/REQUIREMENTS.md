@@ -1,9 +1,11 @@
 # Requirements
 
 Verified against actual repo content (shebangs, Dockerfile base image,
-`terraform/versions.tf`, real flag/version research), not assumed.
-Pattern follows `opencode-model-eval`'s own `REQUIREMENTS.md` — adapted
-to this harness's actual (much smaller) dependency set, not copied.
+`terraform/versions.tf`, real flag/version research), not assumed. Run
+`bash scripts/check-requirements.sh` (or `make check-deps`) to check
+your own machine against this list automatically. Pattern follows
+`opencode-model-eval`'s own `REQUIREMENTS.md` — adapted to this
+harness's actual (much smaller) dependency set, not copied.
 
 ## Always required (host machine)
 

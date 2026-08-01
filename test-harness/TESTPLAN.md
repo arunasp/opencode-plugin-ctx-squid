@@ -5,6 +5,11 @@ archive: one fresh session, one task sequence, full transcript + plugin
 state captured afterward for analysis. This directory is throwaway/
 reusable — delete `.opencode/ctx-squid-store/` between runs to start clean.
 
+Quickest path in: `make help` (see `Makefile`, modeled on
+`opencode-model-eval`'s own) — `make check-deps`, `make test`, `make
+build`, `make server-up` / `make client`, `make capture`, `make tf-*`.
+Everything below still works run directly too; the Makefile just wraps it.
+
 ## What's in this directory
 
 ```
