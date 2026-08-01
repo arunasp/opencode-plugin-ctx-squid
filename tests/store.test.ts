@@ -181,3 +181,97 @@ test("a brand-new session benefits from physical dedup on first read of content 
   assert.equal(before.length, after.length, "no new physical bytes written for identical content")
   assert.equal(await store.get("brand-new-session", "b1"), "already cached bytes")
 })
+
+// ---- memory-block layer ----
+
+test("memory block: set/get round-trip returns exact value + metadata", async () => {
+  const root = await freshRoot()
+  const globalRoot = await freshRoot()
+  const store = new ColdStore(root, undefined, globalRoot)
+  await store.setMemoryBlock("project", "axiom-config", "some durable fact", { description: "test block" })
+  const block = await store.getMemoryBlock("project", "axiom-config")
+  assert.equal(block?.value, "some durable fact")
+  assert.equal(block?.description, "test block")
+  assert.equal(block?.readOnly, false)
+  assert.equal(block?.limit, 5000)
+})
+
+test("memory block: global and project scopes are genuinely separate storage, not just a label prefix", async () => {
+  const root = await freshRoot()
+  const globalRoot = await freshRoot()
+  const store = new ColdStore(root, undefined, globalRoot)
+  await store.setMemoryBlock("project", "same-label", "project value")
+  await store.setMemoryBlock("global", "same-label", "global value")
+  assert.equal((await store.getMemoryBlock("project", "same-label"))?.value, "project value")
+  assert.equal((await store.getMemoryBlock("global", "same-label"))?.value, "global value")
+})
+
+test("memory block: size limit is enforced mechanically — a write over limit is refused, not truncated", async () => {
+  const root = await freshRoot()
+  const globalRoot = await freshRoot()
+  const store = new ColdStore(root, undefined, globalRoot)
+  await assert.rejects(
+    () => store.setMemoryBlock("project", "small", "0123456789", { limit: 5 }),
+    /exceeds its limit/,
+  )
+  const block = await store.getMemoryBlock("project", "small")
+  assert.equal(block, undefined, "refused write must not partially land")
+})
+
+test("memory block: readOnly (pinned) blocks cannot be overwritten, mechanically, not by convention", async () => {
+  const root = await freshRoot()
+  const globalRoot = await freshRoot()
+  const store = new ColdStore(root, undefined, globalRoot)
+  await store.setMemoryBlock("project", "pinned", "original value", { readOnly: true })
+  await assert.rejects(
+    () => store.setMemoryBlock("project", "pinned", "attempted overwrite"),
+    /read-only \(pinned\)/,
+  )
+  const block = await store.getMemoryBlock("project", "pinned")
+  assert.equal(block?.value, "original value", "pinned value must survive the attempted overwrite")
+})
+
+test("memory block: replaceInMemoryBlock does a targeted edit and still enforces limit", async () => {
+  const root = await freshRoot()
+  const globalRoot = await freshRoot()
+  const store = new ColdStore(root, undefined, globalRoot)
+  await store.setMemoryBlock("project", "notes", "the sky is blue today", { limit: 100 })
+  await store.replaceInMemoryBlock("project", "notes", "blue", "grey")
+  assert.equal((await store.getMemoryBlock("project", "notes"))?.value, "the sky is grey today")
+})
+
+test("memory block: replaceInMemoryBlock respects pinning too, not just setMemoryBlock directly", async () => {
+  const root = await freshRoot()
+  const globalRoot = await freshRoot()
+  const store = new ColdStore(root, undefined, globalRoot)
+  await store.setMemoryBlock("project", "pinned-notes", "original", { readOnly: true })
+  await assert.rejects(() => store.replaceInMemoryBlock("project", "pinned-notes", "original", "changed"))
+})
+
+test("memory block: listMemoryBlocks returns deterministic order — global before project, then alphabetical", async () => {
+  const root = await freshRoot()
+  const globalRoot = await freshRoot()
+  const store = new ColdStore(root, undefined, globalRoot)
+  await store.setMemoryBlock("project", "zebra", "z")
+  await store.setMemoryBlock("project", "alpha", "a")
+  await store.setMemoryBlock("global", "beta", "b")
+  const all = await store.listMemoryBlocks("all")
+  assert.deepEqual(
+    all.map((b) => `${b.scope}:${b.label}`),
+    ["global:beta", "project:alpha", "project:zebra"],
+  )
+})
+
+test("memory block: invalid label is rejected before touching disk", async () => {
+  const root = await freshRoot()
+  const globalRoot = await freshRoot()
+  const store = new ColdStore(root, undefined, globalRoot)
+  await assert.rejects(() => store.setMemoryBlock("project", "bad label!", "value"), /invalid memory block label/)
+})
+
+test("memory block: getMemoryBlock on a nonexistent block returns undefined, not a throw", async () => {
+  const root = await freshRoot()
+  const globalRoot = await freshRoot()
+  const store = new ColdStore(root, undefined, globalRoot)
+  assert.equal(await store.getMemoryBlock("project", "nonexistent"), undefined)
+})

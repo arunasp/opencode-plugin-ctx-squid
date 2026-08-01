@@ -43,6 +43,8 @@ resource "docker_image" "ctx_squid" {
     store_sha1        = filesha1("${path.module}/../../.opencode/plugins/lib/store.ts")
     estimate_sha1     = filesha1("${path.module}/../../.opencode/plugins/lib/estimate.ts")
     compress_sha1     = filesha1("${path.module}/../../.opencode/plugins/lib/compress.ts")
+    rtk_sha1          = filesha1("${path.module}/../../.opencode/plugins/lib/rtk.ts")
+    rtk_filters_sha1  = filesha1("${path.module}/../../.opencode/plugins/lib/rtk-filters/filters.json")
     config_sha1       = filesha1("${path.module}/../../.opencode/ctx-squid.jsonc")
     select_model_sha1 = filesha1("${path.module}/../../scripts/select-model.ts")
     run_session_sha1  = filesha1("${path.module}/../../scripts/run-session.ts")

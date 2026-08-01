@@ -20,6 +20,7 @@ import path from "node:path"
 import { ColdStore } from "./lib/store"
 import { estimateTokens, hashArgs } from "./lib/estimate"
 import { liteCompress, cavemanCompress, isJsonLike, truncateBlock } from "./lib/compress"
+import { loadRtkFilters, matchRtkFilter, applyRtkFilter } from "./lib/rtk"
 
 type Config = {
   enabled: boolean
@@ -89,6 +90,7 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
   const config = await loadConfig(directory)
   const storeRoot = path.join(directory, ".opencode", "ctx-squid-store")
   const store = new ColdStore(storeRoot, config.capBytes)
+  const rtkFilters = loadRtkFilters()
 
   // Per-session tally (Layer 0). Reset per plugin load, which in practice
   // means per opencode process — good enough for the /ctx status tool's
@@ -100,19 +102,39 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
   // (see lib/store.ts), so a global key here would let one session's
   // cache entry get read (and wrongly deleted-on-miss) by another.
   const seenReads = new Map<string, { id: string; path?: string }>()
-  // Best-effort "most recently active" sessionID, for the one hook that
-  // has no sessionID of its own — see the messages.transform block below.
-  let mostRecentSessionID: string | undefined
-  // Most-recently-observed model context.limit, keyed by session. Used by
-  // the compression budget gate. experimental.chat.messages.transform
-  // receives no sessionID (confirmed via @opencode-ai/plugin's own type
-  // signature — input: {}), so this is a best-effort process-wide cache
-  // from chat.params rather than a precise per-call lookup; correct for
-  // the common single-active-session case, imprecise if multiple sessions
-  // on different models run concurrently in the same opencode process.
+  // Model context.limit per session, from chat.params (which does carry
+  // a real sessionID). experimental.chat.messages.transform itself gets
+  // none (confirmed via @opencode-ai/plugin's own type — input: {}), but
+  // every message in its own output.messages carries a real, authoritative
+  // sessionID on message.info — the same field real UserMessage/
+  // AssistantMessage types declare, confirmed via the published SDK types
+  // and via how Opencode-DCP (a mature, real, unrelated plugin solving
+  // this exact problem) derives its own current session: reading
+  // lastUserMessage.info.sessionID off the messages array itself, not
+  // relying on any hook-input field. Used below instead of a
+  // best-effort/most-recent guess.
   const modelLimitBySession = new Map<string, number>()
   const modelRefBySession = new Map<string, { providerID: string; modelID: string }>()
   const compactionInFlight = new Set<string>()
+  // opencode's own internal one-shot agents (title generation, native
+  // /compact summarization, session-summary) — real, confirmed names via
+  // source: packages/opencode/src/agent/agent.ts defines native hidden
+  // agents literally named "title"/"compaction"/"summary", and
+  // chat.params's real trigger site (session/llm/request.ts) sets
+  // input.agent = input.agent.name directly from that same config. Far
+  // more precise than matching system-prompt text for this (the pattern
+  // a similar real plugin, Opencode-DCP, uses instead) since this reads
+  // an actual identifier opencode itself assigns, not a string that
+  // happens to currently appear in a prompt.
+  //
+  // Compressing what a summarizer/title-generator itself is reading
+  // defeats its purpose, so messages.transform skips these sessions
+  // entirely below. experimental.session.compacting does NOT get the
+  // same skip — that hook exists specifically to act during the
+  // compaction agent's own call, skipping it there would defeat it
+  // instead.
+  const INTERNAL_AGENT_NAMES = new Set(["title", "compaction", "summary"])
+  const internalAgentSessions = new Set<string>()
 
   if (!config.enabled) {
     return {}
@@ -127,7 +149,9 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
       if (input.model?.providerID && input.model?.id) {
         modelRefBySession.set(input.sessionID, { providerID: input.model.providerID, modelID: input.model.id })
       }
-      mostRecentSessionID = input.sessionID
+      if (INTERNAL_AGENT_NAMES.has(input.agent)) {
+        internalAgentSessions.add(input.sessionID)
+      }
     },
 
     "experimental.session.compacting": async (_input, output) => {
@@ -141,7 +165,12 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
       const total = msgs.length
       if (total <= config.compressRecentTurns) return
 
-      const limit = [...modelLimitBySession.values()].pop() ?? DEFAULT_CONTEXT_LIMIT
+      // Real, exact sessionID for this call — every message carries its
+      // own on .info.sessionID, so no guessing needed despite the hook
+      // itself receiving none.
+      const sessionID = msgs[total - 1]?.info.sessionID
+      if (sessionID && internalAgentSessions.has(sessionID)) return
+      const limit = (sessionID ? modelLimitBySession.get(sessionID) : undefined) ?? DEFAULT_CONTEXT_LIMIT
 
       let estTokens = 0
       for (const m of msgs) {
@@ -182,20 +211,34 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
             // actually recover verbatim — dedupReadTools results are
             // unconditionally cold-stored under `${tool}-${callID}`
             // (see tool.execute.after below), so this id lookup is exact
-            // once we know which session's pointer table to check. This
-            // hook gets no sessionID of its own (confirmed via
-            // @opencode-ai/plugin's own type — input: {}), so it falls
-            // back to the most-recently-observed one from chat.params;
-            // if that's unset, treat as non-recoverable (safe default —
-            // lite-only, never lossy on an unconfirmed guess).
+            // — sessionID here is the real one derived above, not a guess.
             const blockID = `${p.tool}-${p.callID}`
             const recoverable =
               config.dedupReadTools.includes(p.tool) &&
-              mostRecentSessionID !== undefined &&
-              (await store.has(mostRecentSessionID, blockID))
-            p.state.output = recoverable
-              ? `${cavemanCompress(truncated)}\n[compressed by ctx-squid — full output: ctx_recall({id:"${blockID}"})]`
-              : liteCompress(truncated)
+              sessionID !== undefined &&
+              (await store.has(sessionID, blockID))
+            if (!recoverable) {
+              p.state.output = liteCompress(truncated)
+              continue
+            }
+            // RTK first, then caveman on what's left — same stacked
+            // composition OmniRoute's own pipeline uses. Applied to the
+            // RAW output, not the already-truncated one: RTK's own
+            // headLines/tailLines/maxLines does that job, tuned per
+            // command family, better than generic truncateBlock for
+            // anything RTK recognizes. The shell tool's real input field
+            // for the command string is `command` (confirmed via
+            // opencode's own tool/shell.ts) — only shell calls carry a
+            // real command to match filters against; everything else
+            // (and any shell command none of the specific filters
+            // recognize) falls through to the generic-output filter,
+            // OmniRoute's own catch-all.
+            const command = p.tool === "shell" ? String((p.state.input as { command?: unknown }).command ?? "") : ""
+            const rtkFilter =
+              (command && matchRtkFilter(rtkFilters, command)) ?? rtkFilters.find((f) => f.id === "generic-output")
+            const rtkFiltered = rtkFilter ? applyRtkFilter(rtkFilter, p.state.output) : truncated
+            p.state.output =
+              `${cavemanCompress(rtkFiltered)}\n[compressed by ctx-squid — full output: ctx_recall({id:"${blockID}"})]`
           }
         }
       }
@@ -213,17 +256,25 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
       // Only short-circuit if the underlying file (when known) hasn't
       // been marked stale since we cached it — a stale entry means the
       // file changed, so re-reading is correct behavior, not waste.
-      const meta = await store.get(input.sessionID, seen.id)
-      if (meta === undefined) {
+      const previousContent = await store.get(input.sessionID, seen.id)
+      if (previousContent === undefined) {
         // Evicted or dropped since — let it re-run normally.
         seenReads.delete(key)
         return
       }
 
+      // Content inlined directly here, not just a pointer to
+      // ctx_recall({id:...}) for the model to separately decide to call.
+      // The block itself was already mechanical (this throw genuinely
+      // prevents re-execution, no model cooperation needed for that
+      // part) — but recovery used to require the model choosing to
+      // follow up correctly, which is exactly the kind of
+      // intent->actual-result gap that shouldn't depend on model
+      // discretion. Delivering the content in the same turn also saves
+      // the round-trip a separate ctx_recall call would cost.
       throw new Error(
-        `ctx-squid: identical ${toolName} call already executed this session ` +
-          `(block ${seen.id}). Call ctx_recall({ id: "${seen.id}" }) to reuse ` +
-          `the result instead of re-running the tool.`,
+        `ctx-squid: identical ${toolName} call already executed this session (block ${seen.id}). ` +
+          `Not re-run — here is the previous result verbatim:\n\n${previousContent}`,
       )
     },
 
@@ -238,9 +289,21 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
       t.calls += 1
       tally.set(input.sessionID, t)
 
-      // Cold-store every read/grep result so dedup + recall have something
-      // to point at. Write tools are handled separately below (staleness).
-      if (config.dedupReadTools.includes(toolName)) {
+      // Cold-store every tool's output, universally — not just
+      // dedupReadTools — so ctx_recall/ctx_search recoverability never
+      // depends on a compaction summary's fidelity. This is the
+      // mechanical half of compaction hardening: COMPACTION_HARDENING_NOTE
+      // above is a prompt instruction asking the summarizer to preserve
+      // structured state, which is real but is still just a request an
+      // LLM might not follow — exactly the failure mode a real observed
+      // Axiom incident hit (a 42-item violations object dropped from a
+      // summary). Storing the raw output here means recoverability
+      // doesn't depend on that instruction being followed at all: the
+      // data is already safe, on disk, regardless of what the summary
+      // says. Excludes ctx-squid's own tools — storing "the result of a
+      // recall" isn't work product worth keeping.
+      const OWN_TOOLS = new Set(["ctx_recall", "ctx_search", "ctx_status", "ctx_compact_now"])
+      if (!OWN_TOOLS.has(toolName)) {
         const argsHash = hashArgs((input as { args?: unknown }).args)
         const id = `${toolName}-${input.callID}`
         const filePath =
@@ -248,7 +311,15 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
             ? (input as { args: { filePath: string } }).args.filePath
             : undefined
         await store.put(input.sessionID, id, toolName, argsHash, content, filePath)
-        seenReads.set(`${input.sessionID}:${toolName}:${argsHash}`, { id, path: filePath })
+        // Dedup-blocking itself stays scoped to dedupReadTools only,
+        // deliberately conservative (see README) — re-running e.g. a
+        // shell command is not generally safe to skip on identical
+        // arguments alone. Only read/grep-family calls get their
+        // seenReads entry, which is what tool.execute.before actually
+        // checks to decide whether to block a re-run.
+        if (config.dedupReadTools.includes(toolName)) {
+          seenReads.set(`${input.sessionID}:${toolName}:${argsHash}`, { id, path: filePath })
+        }
       }
 
       // Supersede-writes / staleness tagging (Layer 1.5, MESI-derived):

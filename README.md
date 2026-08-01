@@ -56,13 +56,22 @@ both depend on it in production. `ctx-squid.ts` now uses it for:
   text (user/assistant prose) only ever gets whitespace-level `lite`
   compression — zero semantic loss, since there's no cold-store backup to
   fall back on. Older **tool output that ctx-squid already cold-stored**
-  (any `dedupReadTools` result) gets truncated and, past
-  `compressLiteBandTurns`, lossy `caveman` filler-trimming too — safe to
-  be aggressive here specifically because `ctx_recall` can always fetch
-  the untouched original back.
+  (every tool's output now, see "Compaction hardening" below — not just
+  `dedupReadTools`) gets RTK command-aware filtering (`lib/rtk.ts`, 9
+  filters ported from OmniRoute's real filtering algorithm) and, past
+  `compressLiteBandTurns`, lossy `caveman` filler-trimming on top of
+  that — safe to be aggressive here specifically because `ctx_recall` can
+  always fetch the untouched original back.
 - **Truncation is universal**, cold-store-backed or not (head+tail kept,
   noisy middle elided) — the one operation every context-compression
-  plugin in the ecosystem converges on, recoverable or not.
+  plugin in the ecosystem converges on, recoverable or not. For anything
+  RTK recognizes, RTK's own per-command-family head/tail/max-lines tuning
+  replaces the generic version.
+- **Skipped entirely for opencode's own internal sessions** (title
+  generation, native compaction summarization) — real, confirmed agent
+  names (`title`/`compaction`/`summary`) via `chat.params`'s `agent`
+  field, not a system-prompt string match. Compressing what a
+  summarizer itself is reading would work against its own job.
 
 `experimental.session.compacting` is also now used to append a
 compaction-prompt hardening note (`compactionHardeningEnabled`, on by
@@ -70,12 +79,21 @@ default): tells the native LLM-summarizer to preserve structured/JSON-like
 state verbatim rather than narrating around it — a direct response to a
 real observed failure where a compaction summary silently dropped a
 42-item unresolved-violations object and inverted a mount-state claim.
+This has a mechanical half too, not just the prompt ask: every tool's
+output is cold-stored now (see above), so `ctx_recall`/`ctx_search`
+recoverability never actually depends on whether the summarizer followed
+that instruction — the raw data is safe on disk regardless.
 
-Sibling hook `experimental.chat.system.transform` is confirmed to have
-the *same* mutation-discarded bug as `tool.execute.after` —
+`experimental.chat.system.transform` is confirmed to have the *same*
+mutation-discarded bug as `tool.execute.after` for at least one real
+report —
 [anomalyco/opencode#17100](https://github.com/anomalyco/opencode/issues/17100)
-(closed "not planned") — so it's deliberately not used here for anything
-load-bearing.
+(closed "not planned") — but real, released software
+(`joshuadavidthomas/opencode-agent-memory`) bets its entire feature on
+this same hook working, in production. Net: genuinely unresolved, not
+confirmed dead — evidence exists both ways, no live test performed by
+this project either way. Deliberately not used here for anything
+load-bearing until that's settled.
 
 `ctx_compact_now` (new tool, off by default — `forcedCompactionEnabled`)
 calls `client.session.summarize()` directly, bypassing opencode's native
@@ -93,6 +111,33 @@ Also not implemented: semantic/embedding search. `ctx_search` is a plain
 keyword lookup over tool name and file path — an inverted index, not a
 vector index. Deliberate: zero embedding cost, zero LLM cost for the
 search step itself, at the cost of missing paraphrased queries.
+
+## Memory blocks (storage layer only)
+
+`ColdStore` gained a third storage concern, separate from the two-tier
+recall/dedup design above: label-keyed, not content-addressed, not
+session-scoped — the point is visibility across every session and
+surviving compaction, not per-session recoverability. Pattern is Letta-
+style (`opencode-agent-memory`'s own design), reimplemented independently
+here rather than copied.
+
+Two real scopes: `global` (`~/.config/opencode/ctx-squid-memory/`,
+independent of any one project) and `project` (`<root>/memory/`, this
+project only). Both a per-block character `limit` and a `readOnly`
+(pinned) flag are enforced **mechanically** on write — a write that
+exceeds its limit, or targets a pinned block, fails outright rather than
+silently succeeding or truncating. `replaceInMemoryBlock` does a
+targeted find/replace within a block instead of requiring a full
+overwrite, and goes through the same enforcement. `listMemoryBlocks`
+returns a deterministic global-then-alphabetical order, for prompt-cache
+friendliness whenever this does get swept into context.
+
+What's **not** built: the actual injection (sweeping blocks into
+`output.system` via `experimental.chat.system.transform`) and the tools
+to let a model read/write them. Gated on confirming that hook's
+mutations actually reach the model live — see the compression section
+above. The storage layer doesn't depend on that being resolved, which is
+why it's built now regardless.
 
 ---
 
@@ -129,7 +174,7 @@ cd ~/src/opencode-ctx-squid
 
 # 2. Run the test suite before deploying anything — verify, don't assume
 node --experimental-strip-types --test tests/*.test.ts
-# expect: "# pass 19" / "# fail 0"
+# expect: "# pass 43" / "# fail 0"
 
 # 3a. Project-level install (this project only)
 cp -r .opencode /path/to/your-project/
@@ -280,48 +325,72 @@ path where compaction could reach it. Concretely:
 
 ## Known open items
 
-
 - No object-size ceiling yet (tool outputs of any size are cold-stored
   today; add a config cap once real output-size distribution is known).
 - No `ctx_reindex` / index-compaction step yet — the inverted index here
   is small enough (one entry per block) that this hasn't been needed;
   revisit if the block count grows large enough for `ctx_search` itself
   to become slow.
-- Dedup is scoped to `read`/`grep` only, deliberately conservative. Do not
-  add `bash` or other tools with side effects to `dedupReadTools` without
-  changing the short-circuit logic — re-running a `bash` command is not
-  generally safe to skip based on identical arguments alone.
+- Dedup-*blocking* is scoped to `read`/`grep` only, deliberately
+  conservative — do not add `bash`/`shell` or other tools with side
+  effects to `dedupReadTools` without changing the short-circuit logic,
+  re-running a shell command is not generally safe to skip based on
+  identical arguments alone. Cold-*storing* is universal (every tool's
+  output gets a recoverable block, see "Compaction hardening" above) —
+  these are two separate things now, only the blocking half stays
+  scoped.
 - `experimental.chat.messages.transform`'s mutation-propagation is
   confirmed via third-party plugin evidence (DCP, superpowers), not via a
   live opencode run of *this* plugin — that's still the last real gap
   before calling the compression layer production-ready. Same caveat
   applies to `experimental.session.compacting`'s `output.context` field.
-- `modelLimitBySession`/`modelRefBySession`/`mostRecentSessionID` are
-  process-wide best-effort caches (several hooks — `chat.params`,
-  `experimental.chat.messages.transform` — receive no sessionID or no
-  sessionID on every call), not precise per-session lookups — imprecise
-  if multiple sessions on different models run concurrently in one
-  opencode process. This is a *different* limitation from the store's own
-  multi-session isolation (fixed below) — it affects the compression
-  budget gate and the messages.transform recoverability check
-  specifically, not `ctx_recall`/`ctx_search`/dedup, which get a real
-  `sessionID` from their own hook/tool inputs directly. See `ctx-squid.ts`
-  comments.
-- ~~Store had no multi-session isolation~~ — fixed: `lib/store.ts` is now
-  a two-tier, content-addressed, per-session-pointer design (see
-  "Retention policy detail" above). Not yet run against a real multi-tenant
-  server (`opencode-model-eval`) to confirm live — verified via unit
-  tests (session isolation, cross-session physical dedup, orphan-first
-  eviction) only so far.
-- `lib/instructions.ts` (AGENTS.md snapshot/recovery) and real
-  provider-reported token counts (vs. the `chars/4` estimate used
-  throughout) remain unbuilt — see project memory for the fuller Stage-2
-  scope this was cut down from.
-- `lib/memory.ts` (durable, cross-session, cross-compaction memory blocks
-  — separate from the session-scoped recall/dedup store above) is
-  designed but not built, gated on confirming
-  `experimental.chat.system.transform` mutations actually reach the model
-  live (currently unresolved — see project memory).
+- `modelLimitBySession`/`modelRefBySession` are process-wide best-effort
+  caches (`chat.params` doesn't fire on every possible call pattern),
+  not precise per-session lookups in every edge case — imprecise if
+  multiple sessions on different models run concurrently in one opencode
+  process. `experimental.chat.messages.transform` itself no longer needs
+  a fallback for this specifically — it derives the real, exact
+  `sessionID` directly from `message.info.sessionID` on its own
+  `output.messages` (confirmed real field, see `ctx-squid.ts` comments;
+  same pattern a mature real plugin, Opencode-DCP, uses for the same
+  problem).
+- `lib/instructions.ts` (AGENTS.md snapshot/recovery) — superseded in
+  concept by the memory-block layer below, not built as its own thing.
+- Memory blocks (`ColdStore.getMemoryBlock`/`setMemoryBlock`/
+  `listMemoryBlocks`/`replaceInMemoryBlock` in `lib/store.ts`): the
+  **storage layer** is built — label-keyed, two real scopes (global
+  `~/.config/opencode/ctx-squid-memory/`, project `<root>/memory/`),
+  size limit and pinning (`readOnly`) both enforced mechanically on
+  write, deterministic global-then-alphabetical ordering for prompt-cache
+  friendliness. What's **not** built yet: the actual injection into
+  context (sweeping blocks into `output.system` via
+  `experimental.chat.system.transform`, and the tools to let a model read/
+  write them) — gated on confirming that hook's mutations actually reach
+  the model live (currently unresolved, see project memory).
+- RTK command-aware filtering (`lib/rtk.ts` + `lib/rtk-filters/filters.json`,
+  9 filters ported from OmniRoute's real filtering algorithm, MIT-licensed)
+  is built and wired into the compression tier's lossy branch, ahead of
+  `cavemanCompress`. Only matches shell/`command`-bearing tool calls
+  against the specific filters; everything else in the lossy tier falls
+  back to the `generic-output` filter. Real OmniRoute test fixtures reused
+  as regression tests, not invented from scratch.
+- Internal-agent guard: `chat.params`'s real `agent` field (confirmed via
+  opencode's own source — native hidden agents literally named `title`/
+  `compaction`/`summary`) is used to skip compression for those sessions
+  specifically — compressing what a title-generator or the native
+  compaction summarizer itself is reading would work against its own job.
+  `experimental.session.compacting`'s hardening note deliberately does
+  **not** get the same skip — that hook exists specifically to act during
+  the compaction agent's own call.
+- Compaction hardening now has a mechanical half, not just the prompt
+  instruction: every tool's output is cold-stored regardless of
+  `dedupReadTools` scope (see above), so `ctx_recall`/`ctx_search`
+  recoverability never depends on whether a compaction summary actually
+  preserved something — the raw data is already safe on disk either way.
+- Dedup-block recovery is no longer a discretionary second step: the
+  `tool.execute.before` throw now inlines the full previous result
+  directly in the error message, rather than pointing at a separate
+  `ctx_recall` call the model has to choose to make correctly.
 
 ## License
 

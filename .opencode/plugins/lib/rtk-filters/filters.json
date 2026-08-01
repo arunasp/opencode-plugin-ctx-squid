@@ -1,0 +1,120 @@
+[
+  {
+    "id": "git-status",
+    "match": { "commands": ["^git\\s+status\\b"] },
+    "rules": {
+      "includePatterns": ["^On branch ", "^Your branch ", "^Changes ", "^Untracked files:", "^\\s*(modified|new file|deleted|renamed|both modified):", "^\\s*[MADRCU?!]{1,2}\\s+"],
+      "dropPatterns": ["^\\s*$", "^\\s*\\(use .*\\)$"],
+      "collapsePatterns": [],
+      "deduplicate": false,
+      "headLines": 12,
+      "tailLines": 20,
+      "maxLines": 80
+    }
+  },
+  {
+    "id": "git-diff",
+    "match": { "commands": ["^git\\s+(?:diff|show)\\b"] },
+    "rules": {
+      "includePatterns": [],
+      "dropPatterns": ["^index [0-9a-f]+\\.\\.[0-9a-f]+.*$", "^--- a/", "^\\+\\+\\+ b/"],
+      "collapsePatterns": ["^\\s*$"],
+      "deduplicate": true,
+      "headLines": 40,
+      "tailLines": 50,
+      "maxLines": 180
+    }
+  },
+  {
+    "id": "build-typescript",
+    "match": { "commands": ["^(?:tsc|npm\\s+run\\s+typecheck)\\b"] },
+    "rules": {
+      "includePatterns": ["TS\\d{4}:", "error TS\\d{4}", "^Found \\d+ errors?"],
+      "dropPatterns": ["^\\s*$"],
+      "collapsePatterns": [],
+      "deduplicate": false,
+      "headLines": 20,
+      "tailLines": 40,
+      "maxLines": 120
+    }
+  },
+  {
+    "id": "npm-install",
+    "match": { "commands": ["^(?:npm|pnpm|yarn)\\s+(?:install|add|update)\\b"] },
+    "rules": {
+      "includePatterns": ["added \\d+ packages", "removed \\d+ packages", "changed \\d+ packages", "audited \\d+ packages", "vulnerabilities", "WARN", "ERR!"],
+      "dropPatterns": ["^\\s*$", "^\\s*\\|", "^Progress:"],
+      "collapsePatterns": [],
+      "deduplicate": false,
+      "headLines": 20,
+      "tailLines": 30,
+      "maxLines": 80
+    }
+  },
+  {
+    "id": "test-vitest",
+    "match": { "commands": ["^(?:vitest|npm\\s+(?:run\\s+)?test:vitest)\\b"] },
+    "rules": {
+      "includePatterns": ["^\\s*FAIL\\s+", "^\\s*❯\\s+", "^\\s*×\\s+", "Test Files\\s+", "Tests\\s+", "Duration\\s+", "Error:", "AssertionError", "\\s+at\\s+"],
+      "dropPatterns": ["^\\s*✓\\s+", "^\\s*stdout \\|", "^\\s*stderr \\|"],
+      "collapsePatterns": ["^\\s*at "],
+      "deduplicate": true,
+      "headLines": 24,
+      "tailLines": 50,
+      "maxLines": 140
+    }
+  },
+  {
+    "id": "test-pytest",
+    "match": { "commands": ["^(?:pytest|python\\s+-m\\s+pytest)\\b"] },
+    "rules": {
+      "includePatterns": ["^FAILED ", "^ERROR ", "^E\\s+", "Traceback \\(most recent call last\\):", "=+ short test summary info =+", "=+ .*failed", "AssertionError"],
+      "dropPatterns": ["^\\.", "^\\s*$"],
+      "collapsePatterns": ["^E\\s+"],
+      "deduplicate": true,
+      "headLines": 28,
+      "tailLines": 60,
+      "maxLines": 160
+    }
+  },
+  {
+    "id": "test-jest",
+    "match": { "commands": ["^(?:jest|npm\\s+(?:run\\s+)?test)\\b"] },
+    "rules": {
+      "includePatterns": ["^FAIL\\s+", "^\\s*●\\s+", "Expected:", "Received:", "Test Suites:", "Tests:", "Snapshots:", "Time:", "\\s+at\\s+"],
+      "dropPatterns": ["^PASS\\s+", "^\\s*✓\\s+"],
+      "collapsePatterns": ["^\\s*at "],
+      "deduplicate": true,
+      "headLines": 24,
+      "tailLines": 50,
+      "maxLines": 140
+    }
+  },
+  {
+    "id": "test-go",
+    "match": { "commands": ["^go\\s+test\\b"] },
+    "rules": {
+      "stripAnsi": true,
+      "includePatterns": ["^--- FAIL:", "^FAIL", "^ok\\s+", "^panic:", "^\\s+.*_test\\.go:\\d+", "^\\s*Error"],
+      "dropPatterns": ["^\\s*$"],
+      "collapsePatterns": ["^=== RUN"],
+      "deduplicate": true,
+      "headLines": 35,
+      "tailLines": 60,
+      "maxLines": 160
+    }
+  },
+  {
+    "id": "generic-output",
+    "match": { "commands": [] },
+    "rules": {
+      "includePatterns": [],
+      "dropPatterns": ["^\\s*$"],
+      "collapsePatterns": [],
+      "deduplicate": false,
+      "headLines": 35,
+      "tailLines": 45,
+      "maxLines": 120
+    }
+  }
+]

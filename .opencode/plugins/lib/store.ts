@@ -33,6 +33,7 @@
 
 import { promises as fs } from "node:fs"
 import path from "node:path"
+import os from "node:os"
 import { createHash } from "node:crypto"
 
 export type PointerMeta = {
@@ -54,6 +55,18 @@ export type ContentMeta = {
   refCount: number
 }
 
+export type MemoryScope = "global" | "project"
+
+export type MemoryBlock = {
+  scope: MemoryScope
+  label: string
+  description: string
+  limit: number
+  readOnly: boolean
+  value: string
+  lastModified: number
+}
+
 type SessionIndex = Record<string, PointerMeta>
 type ContentIndex = Record<string, ContentMeta>
 
@@ -61,6 +74,8 @@ const CONTENT_INDEX_FILE = "content-index.json"
 const CONTENT_DIR = "content"
 const SESSIONS_DIR = "sessions"
 const SESSION_INDEX_FILE = "index.json"
+const MEMORY_DIR = "memory"
+const DEFAULT_MEMORY_BLOCK_LIMIT = 5000 // chars, matches opencode-agent-memory's own default
 
 function hashContent(content: string): string {
   // sha256, not the FNV-1a used for argsHash elsewhere — content-addressed
@@ -73,14 +88,20 @@ function hashContent(content: string): string {
 export class ColdStore {
   private readonly root: string
   private readonly capBytes: number
+  private readonly globalMemoryRoot: string
   private contentIndex: ContentIndex = {}
   private contentLoaded = false
   private cachedTotalBytes = 0
   private readonly sessionIndexes = new Map<string, SessionIndex>()
 
-  constructor(root: string, capBytes = 100 * 1024 * 1024 /* Squid cache_dir default: 100 MB */) {
+  constructor(
+    root: string,
+    capBytes = 100 * 1024 * 1024 /* Squid cache_dir default: 100 MB */,
+    globalMemoryRoot = path.join(os.homedir(), ".config", "opencode", "ctx-squid-memory"),
+  ) {
     this.root = root
     this.capBytes = capBytes
+    this.globalMemoryRoot = globalMemoryRoot
   }
 
   // ---- physical layer ----
@@ -300,4 +321,134 @@ export class ColdStore {
       staleSessionPointers: pointers.filter((p) => p.stale).length,
     }
   }
+
+  // ---- memory-block layer — label-keyed, not content-addressed; not
+  // session-scoped, deliberately (the whole point is visibility across
+  // every session and surviving compaction). A genuinely separate
+  // storage concern from the two tiers above, kept in this same class
+  // per the original design direction ("same ColdStore pattern... not a
+  // new subsystem"), not a content-hash/refcount concern at all.
+  //
+  // Two real scopes: "global" (~/.config/opencode/ctx-squid-memory/,
+  // independent of this store's own project-scoped root — survives
+  // switching projects entirely, e.g. Axiom-configuration-style
+  // instructions that apply everywhere) and "project" (<root>/memory/,
+  // this project only).
+  //
+  // Size cap and the readOnly flag are both enforced mechanically here,
+  // not left as something a plugin author has to remember to check
+  // before calling setMemoryBlock — a write that would exceed limit, or
+  // that targets a pinned block, fails outright rather than silently
+  // succeeding. This is the actual point of building this layer at all:
+  // a limit or a pin that's only a comment or a convention is exactly
+  // the enforcement-only-on-paper failure mode this whole design step
+  // exists to avoid.
+
+  private memoryDir(scope: MemoryScope): string {
+    return scope === "global" ? this.globalMemoryRoot : path.join(this.root, MEMORY_DIR)
+  }
+
+  private memoryFile(scope: MemoryScope, label: string): string {
+    return path.join(this.memoryDir(scope), `${validateMemoryLabel(label)}.json`)
+  }
+
+  async getMemoryBlock(scope: MemoryScope, label: string): Promise<MemoryBlock | undefined> {
+    const filePath = this.memoryFile(scope, label)
+    try {
+      const [raw, stat] = await Promise.all([fs.readFile(filePath, "utf8"), fs.stat(filePath)])
+      const parsed = JSON.parse(raw) as Omit<MemoryBlock, "lastModified">
+      return { ...parsed, lastModified: stat.mtimeMs }
+    } catch {
+      return undefined
+    }
+  }
+
+  async listMemoryBlocks(scope: MemoryScope | "all"): Promise<MemoryBlock[]> {
+    const scopes: MemoryScope[] = scope === "all" ? ["global", "project"] : [scope]
+    const blocks: MemoryBlock[] = []
+    for (const s of scopes) {
+      const dir = this.memoryDir(s)
+      let entries: string[]
+      try {
+        entries = await fs.readdir(dir)
+      } catch {
+        continue
+      }
+      for (const entry of entries) {
+        if (!entry.endsWith(".json")) continue
+        const block = await this.getMemoryBlock(s, entry.slice(0, -".json".length))
+        if (block) blocks.push(block)
+      }
+    }
+    // Deterministic ordering for prompt-cache friendliness when this is
+    // eventually swept into context — global before project, then
+    // alphabetical by label. Same reasoning opencode-agent-memory's own
+    // stableSortBlocks documents: unstable ordering means a rebuilt
+    // prompt prefix diverges from the previous one for no content
+    // reason, which costs a cache hit for nothing.
+    blocks.sort((a, b) => {
+      if (a.scope !== b.scope) return a.scope === "global" ? -1 : 1
+      return a.label.localeCompare(b.label)
+    })
+    return blocks
+  }
+
+  async setMemoryBlock(
+    scope: MemoryScope,
+    label: string,
+    value: string,
+    opts?: { description?: string; limit?: number; readOnly?: boolean },
+  ): Promise<void> {
+    const safeLabel = validateMemoryLabel(label)
+    const existing = await this.getMemoryBlock(scope, safeLabel)
+
+    // Pinning enforced here, mechanically — not a convention the caller
+    // has to remember to respect. A pinned block cannot be overwritten
+    // by this call at all, full stop, regardless of who's calling it or
+    // why.
+    if (existing?.readOnly) {
+      throw new Error(`ctx-squid: memory block ${scope}:${safeLabel} is read-only (pinned) — cannot overwrite.`)
+    }
+
+    const limit = opts?.limit ?? existing?.limit ?? DEFAULT_MEMORY_BLOCK_LIMIT
+    if (value.length > limit) {
+      throw new Error(
+        `ctx-squid: memory block ${scope}:${safeLabel} exceeds its limit ` +
+          `(${value.length} chars > ${limit} limit) — write refused, not truncated silently.`,
+      )
+    }
+
+    const dir = this.memoryDir(scope)
+    await fs.mkdir(dir, { recursive: true })
+    const block: Omit<MemoryBlock, "lastModified"> = {
+      scope,
+      label: safeLabel,
+      description: opts?.description ?? existing?.description ?? "",
+      limit,
+      readOnly: opts?.readOnly ?? existing?.readOnly ?? false,
+      value,
+    }
+    await fs.writeFile(this.memoryFile(scope, safeLabel), JSON.stringify(block), "utf8")
+  }
+
+  // Targeted find/replace within a block instead of a full overwrite —
+  // cheaper for a model to express a small edit, and still goes through
+  // the same pin + limit enforcement as setMemoryBlock (delegates to it,
+  // doesn't duplicate the checks).
+  async replaceInMemoryBlock(scope: MemoryScope, label: string, oldText: string, newText: string): Promise<void> {
+    const block = await this.getMemoryBlock(scope, label)
+    if (!block) throw new Error(`ctx-squid: memory block ${scope}:${label} not found.`)
+    if (!block.value.includes(oldText)) {
+      throw new Error(`ctx-squid: text not found in memory block ${scope}:${label}.`)
+    }
+    await this.setMemoryBlock(scope, label, block.value.replace(oldText, newText))
+  }
+}
+
+function validateMemoryLabel(label: string): string {
+  const trimmed = label.trim()
+  if (!/^[a-z0-9][a-z0-9-_]{1,60}$/i.test(trimmed)) {
+    throw new Error(`ctx-squid: invalid memory block label "${label}" — letters/numbers/dash/underscore, 2-61 chars.`)
+  }
+  return trimmed
 }
