@@ -129,7 +129,7 @@ cd ~/src/opencode-ctx-squid
 
 # 2. Run the test suite before deploying anything — verify, don't assume
 node --experimental-strip-types --test tests/*.test.ts
-# expect: "# pass 14" / "# fail 0"
+# expect: "# pass 19" / "# fail 0"
 
 # 3a. Project-level install (this project only)
 cp -r .opencode /path/to/your-project/
@@ -212,19 +212,74 @@ Modeled directly on Squid's own defaults, not invented fresh:
 
 - **Cap**: 100 MB, same number as Squid's `cache_dir` default — a
   deliberately conservative starting point, meant to be raised once real
-  usage data justifies it.
-- **Eviction**: LRU by recall time, stale-first. Squid's own default
-  policy is plain LRU ("the default policy, not only for Squid, but for
-  most other caching products... popular because it's almost trivial to
-  implement"); GDSF/LFUDA-style frequency-aware alternatives were
-  considered and deliberately not implemented as the default, to keep the
-  eviction path fully mechanical.
+  usage data justifies it. Applies to the physical layer (see below), not
+  per-session.
+- **Eviction**: LRU by last-access time, orphan-first (`refCount === 0`
+  content evicted before anything still pointed at). Squid's own default
+  policy is plain LRU; GDSF/LFUDA-style frequency-aware alternatives were
+  considered and deliberately not implemented, to keep the eviction path
+  fully mechanical.
 - **Object-size ceiling**: not yet implemented in code (open item — see
   below). Squid's own default (`maximum_object_size` = 4 MB) is for web
   objects and shouldn't be imported blindly for tool-output sizes; needs
   its own calibration.
 
+### Two-tier store: content-addressed physical layer + per-session pointers
+
+Real gap found running behind a shared multi-session server
+(`opencode-model-eval`'s pattern: one server, one directory, many
+sequential/concurrent eval sessions varying only provider/model) — the
+original single-tier design implicitly assumed one user, one session,
+never stated as an assumption until that came up. Plugin instances are
+cached per `directory`, not per session (confirmed via opencode's own
+`InstanceState`), so every session hitting one server shares one plugin
+instance and, without this split, would have shared *and leaked into*
+each other's dedup state and cold-stored content.
+
+Split into two tiers as a result:
+
+- **Physical layer** (`content/<sha256>.json`, `content-index.json`):
+  content-addressed, refcounted, shared across every session on this
+  server. Two sessions reading the identical file store it once, not
+  twice — real storage efficiency, not a compromise.
+- **Session layer** (`sessions/<sessionID>/index.json`): per-session
+  pointer tables. A session's dedup-check and its `ctx_recall`/
+  `ctx_search` visibility only ever consult its *own* pointers — never
+  another session's, even when both point at the exact same physical
+  bytes. This is the actual fix for the cross-session bleed: Session B's
+  identical-but-unrelated read no longer gets falsely dedup-blocked
+  against Session A's history, and B can't `ctx_recall` content it never
+  itself produced.
+
+Staleness moved from a physical-block property to a per-pointer one,
+deliberately: the same physical bytes can be valid for one session's path
+record and stale for another's — staleness is a session's opinion about
+a path, not a fact about content.
+
+### Survives new sessions and opencode's own `/compact` — by construction, not special-cased
+
+Both tiers are disk state; compaction only ever touches conversation
+*message history* within a session, never the filesystem. Nothing needs
+to specifically protect this store from compaction — there's no code
+path where compaction could reach it. Concretely:
+
+- **New sessions**: a session's own pointer table starts empty (correct
+  — it never made those calls itself), but the moment it reads something
+  another session already cold-stored, the physical dedup applies
+  immediately — no re-write, no wasted bytes, `put()` just links a new
+  pointer to the existing physical blob.
+- **Compaction**: a session's pointer table isn't part of what gets
+  summarized or pruned, so it survives a `/compact` (native or
+  `ctx_compact_now`-forced) completely untouched. What compaction *can*
+  do is wipe the explicit `"call ctx_recall({id:...})"` text ctx-squid
+  injected into a since-summarized turn — `ctx_search` is the intended
+  rediscovery path for that case: it's scoped to the calling session's
+  own (compaction-untouched) pointer table, so a session can always
+  re-find its own prior blocks by tool name or path substring regardless
+  of what got summarized away.
+
 ## Known open items
+
 
 - No object-size ceiling yet (tool outputs of any size are cold-stored
   today; add a config cap once real output-size distribution is known).
@@ -241,14 +296,32 @@ Modeled directly on Squid's own defaults, not invented fresh:
   live opencode run of *this* plugin — that's still the last real gap
   before calling the compression layer production-ready. Same caveat
   applies to `experimental.session.compacting`'s `output.context` field.
-- `modelLimitBySession`/`modelRefBySession` are process-wide best-effort
-  caches (the hook receives no sessionID), not precise per-session
-  lookups — imprecise if multiple sessions on different models run
-  concurrently in one opencode process. See `ctx-squid.ts` comments.
+- `modelLimitBySession`/`modelRefBySession`/`mostRecentSessionID` are
+  process-wide best-effort caches (several hooks — `chat.params`,
+  `experimental.chat.messages.transform` — receive no sessionID or no
+  sessionID on every call), not precise per-session lookups — imprecise
+  if multiple sessions on different models run concurrently in one
+  opencode process. This is a *different* limitation from the store's own
+  multi-session isolation (fixed below) — it affects the compression
+  budget gate and the messages.transform recoverability check
+  specifically, not `ctx_recall`/`ctx_search`/dedup, which get a real
+  `sessionID` from their own hook/tool inputs directly. See `ctx-squid.ts`
+  comments.
+- ~~Store had no multi-session isolation~~ — fixed: `lib/store.ts` is now
+  a two-tier, content-addressed, per-session-pointer design (see
+  "Retention policy detail" above). Not yet run against a real multi-tenant
+  server (`opencode-model-eval`) to confirm live — verified via unit
+  tests (session isolation, cross-session physical dedup, orphan-first
+  eviction) only so far.
 - `lib/instructions.ts` (AGENTS.md snapshot/recovery) and real
   provider-reported token counts (vs. the `chars/4` estimate used
   throughout) remain unbuilt — see project memory for the fuller Stage-2
   scope this was cut down from.
+- `lib/memory.ts` (durable, cross-session, cross-compaction memory blocks
+  — separate from the session-scoped recall/dedup store above) is
+  designed but not built, gated on confirming
+  `experimental.chat.system.transform` mutations actually reach the model
+  live (currently unresolved — see project memory).
 
 ## License
 

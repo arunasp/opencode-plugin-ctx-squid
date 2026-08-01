@@ -95,8 +95,14 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
   // "this session so far" reading; durable history lives in cold storage,
   // not in this map.
   const tally = new Map<string, { tokens: number; calls: number }>()
-  // args-hash -> { id, tokens, path } for read-tool dedup, keyed per tool.
+  // Session-scoped: `${sessionID}:${toolName}:${argsHash}` -> block id.
+  // Must carry sessionID now — the underlying store is session-scoped
+  // (see lib/store.ts), so a global key here would let one session's
+  // cache entry get read (and wrongly deleted-on-miss) by another.
   const seenReads = new Map<string, { id: string; path?: string }>()
+  // Best-effort "most recently active" sessionID, for the one hook that
+  // has no sessionID of its own — see the messages.transform block below.
+  let mostRecentSessionID: string | undefined
   // Most-recently-observed model context.limit, keyed by session. Used by
   // the compression budget gate. experimental.chat.messages.transform
   // receives no sessionID (confirmed via @opencode-ai/plugin's own type
@@ -121,6 +127,7 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
       if (input.model?.providerID && input.model?.id) {
         modelRefBySession.set(input.sessionID, { providerID: input.model.providerID, modelID: input.model.id })
       }
+      mostRecentSessionID = input.sessionID
     },
 
     "experimental.session.compacting": async (_input, output) => {
@@ -174,10 +181,18 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
             // Lossy caveman rewriting only for tool output ctx-squid can
             // actually recover verbatim — dedupReadTools results are
             // unconditionally cold-stored under `${tool}-${callID}`
-            // (see tool.execute.after below), so this id lookup is exact,
-            // not a guess.
+            // (see tool.execute.after below), so this id lookup is exact
+            // once we know which session's pointer table to check. This
+            // hook gets no sessionID of its own (confirmed via
+            // @opencode-ai/plugin's own type — input: {}), so it falls
+            // back to the most-recently-observed one from chat.params;
+            // if that's unset, treat as non-recoverable (safe default —
+            // lite-only, never lossy on an unconfirmed guess).
             const blockID = `${p.tool}-${p.callID}`
-            const recoverable = config.dedupReadTools.includes(p.tool) && (await store.has(blockID))
+            const recoverable =
+              config.dedupReadTools.includes(p.tool) &&
+              mostRecentSessionID !== undefined &&
+              (await store.has(mostRecentSessionID, blockID))
             p.state.output = recoverable
               ? `${cavemanCompress(truncated)}\n[compressed by ctx-squid — full output: ctx_recall({id:"${blockID}"})]`
               : liteCompress(truncated)
@@ -191,14 +206,14 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
       if (!config.dedupReadTools.includes(toolName)) return
 
       const argsHash = hashArgs(output.args)
-      const key = `${toolName}:${argsHash}`
+      const key = `${input.sessionID}:${toolName}:${argsHash}`
       const seen = seenReads.get(key)
       if (!seen) return
 
       // Only short-circuit if the underlying file (when known) hasn't
       // been marked stale since we cached it — a stale entry means the
       // file changed, so re-reading is correct behavior, not waste.
-      const meta = await store.get(seen.id)
+      const meta = await store.get(input.sessionID, seen.id)
       if (meta === undefined) {
         // Evicted or dropped since — let it re-run normally.
         seenReads.delete(key)
@@ -232,17 +247,19 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
           typeof (input as { args?: { filePath?: string } }).args?.filePath === "string"
             ? (input as { args: { filePath: string } }).args.filePath
             : undefined
-        await store.put(id, toolName, argsHash, content, filePath)
-        seenReads.set(`${toolName}:${argsHash}`, { id, path: filePath })
+        await store.put(input.sessionID, id, toolName, argsHash, content, filePath)
+        seenReads.set(`${input.sessionID}:${toolName}:${argsHash}`, { id, path: filePath })
       }
 
       // Supersede-writes / staleness tagging (Layer 1.5, MESI-derived):
       // a write/edit completing against a path invalidates any cold block
-      // recorded against that same path.
+      // recorded against that same path, scoped to this session's own
+      // pointer table (another session's identical path/content is its
+      // own business, not this session's to invalidate).
       if (config.writeTools.includes(toolName)) {
         const filePath = (input as { args?: { filePath?: string } }).args?.filePath
         if (typeof filePath === "string") {
-          const staled = await store.markStaleByPath(filePath)
+          const staled = await store.markStaleByPath(input.sessionID, filePath)
           if (staled.length) {
             await client.app.log({
               body: {
@@ -266,10 +283,11 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
         args: {
           id: tool.schema.string(),
         },
-        async execute(args) {
-          const content = await store.get(args.id)
+        async execute(args, context) {
+          if (!context.sessionID) return "ctx-squid: no sessionID in tool context."
+          const content = await store.get(context.sessionID, args.id)
           if (content === undefined) {
-            return `ctx-squid: no block found for id "${args.id}" (evicted, never existed, or store was cleared).`
+            return `ctx-squid: no block found for id "${args.id}" (evicted, never existed, belongs to a different session, or the store was cleared).`
           }
           return content
         },
@@ -278,13 +296,15 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
       ctx_search: tool({
         description:
           "Search ctx-squid's cold store for prior tool results by tool name or file path " +
-          "substring. Returns candidate block IDs to pass to ctx_recall — this is a plain " +
-          "keyword lookup over an inverted index, not semantic search.",
+          "substring, scoped to this session's own history. Returns candidate block IDs to " +
+          "pass to ctx_recall — this is a plain keyword lookup over an inverted index, not " +
+          "semantic search.",
         args: {
           query: tool.schema.string(),
         },
-        async execute(args) {
-          const results = await store.search(args.query)
+        async execute(args, context) {
+          if (!context.sessionID) return "ctx-squid: no sessionID in tool context."
+          const results = await store.search(context.sessionID, args.query)
           if (results.length === 0) return `ctx-squid: no matches for "${args.query}".`
           return results
             .slice(0, 20)
@@ -330,13 +350,14 @@ export const CtxSquid: Plugin = async ({ directory, client }) => {
           "and what state it's tracking.",
         args: {},
         async execute(_args, context) {
-          const stats = await store.stats()
-          const sessionTally = tally.get(context.sessionID ?? "") ?? { tokens: 0, calls: 0 }
+          const sessionID = context.sessionID ?? ""
+          const stats = await store.stats(sessionID)
+          const sessionTally = tally.get(sessionID) ?? { tokens: 0, calls: 0 }
           return [
             `ctx-squid status`,
-            `  cold store: ${stats.blocks} blocks, ${(stats.totalBytes / 1024 / 1024).toFixed(2)} MB ` +
-              `/ ${(stats.capBytes / 1024 / 1024).toFixed(0)} MB cap`,
-            `  stale blocks: ${stats.staleBlocks}`,
+            `  physical cold store (shared across sessions): ${stats.physicalBlocks} blocks, ` +
+              `${(stats.totalBytes / 1024 / 1024).toFixed(2)} MB / ${(stats.capBytes / 1024 / 1024).toFixed(0)} MB cap`,
+            `  this session's own pointers: ${stats.sessionPointers} (${stats.staleSessionPointers} stale)`,
             `  this session: ${sessionTally.calls} tool calls, ~${sessionTally.tokens} tokens tallied`,
             ``,
             `Known limitation: ctx-squid does not remove already-executed tool output from`,
