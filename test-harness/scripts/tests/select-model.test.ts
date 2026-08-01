@@ -1,6 +1,11 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
+import { fileURLToPath } from "node:url"
+import path from "node:path"
 import { parseModels, isFree, freeCandidates, autoSelect } from "../select-model.ts"
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 // Shaped like real `opencode models --verbose` output per opencode's own
 // CLI source (packages/opencode/src/cli/cmd/models.ts): providerID/modelID
@@ -91,4 +96,60 @@ test("autoSelect returns undefined when every candidate is excluded or non-free"
   excludeEverythingFree.add("opencode/hy3-free")
   const selected = autoSelect(records, excludeEverythingFree)
   assert.equal(selected, undefined)
+})
+
+// Real-data regression tests. This fixture is a real `opencode models`
+// capture (634 records) that surfaced two real bugs on first run: (1)
+// parseModels() got stuck on line 1 (only 1/634 parsed) because this
+// capture has NO per-model JSON metadata at all -- the original
+// assumption that a block always follows each line was simply wrong,
+// not just occasionally absent; (2) with zero metadata anywhere,
+// isFree() defaulting absent-cost to "free" meant autoSelect() saw 634
+// "free" candidates and would have silently picked among them with zero
+// real cost-safety verification. Both fixed; these tests pin the fix.
+
+test("real capture: every line parses to a record (no records silently swallowed)", () => {
+  const raw = readFileSync(path.join(__dirname, "fixtures-real-opencode-models.txt"), "utf8")
+  const totalLines = raw.split("\n").filter((l) => l.trim().length > 0).length
+  const records = parseModels(raw)
+  assert.equal(records.length, totalLines)
+})
+
+test("real capture: multi-segment provider paths split on the first slash, matching the original Python script's own partition() behavior", () => {
+  const raw = readFileSync(path.join(__dirname, "fixtures-real-opencode-models.txt"), "utf8")
+  const records = parseModels(raw)
+  const ollama = records.find((r) => r.fullId === "local/ollama/qwen3-coder:30b")
+  assert.equal(ollama?.provider, "local")
+  assert.equal(ollama?.model, "ollama/qwen3-coder:30b")
+})
+
+test("real capture: zero metadata anywhere means every record trivially passes isFree() (documents the real hazard, not a desired outcome)", () => {
+  const raw = readFileSync(path.join(__dirname, "fixtures-real-opencode-models.txt"), "utf8")
+  const records = parseModels(raw)
+  assert.equal(freeCandidates(records, new Set()).length, records.length)
+})
+
+test("real capture: autoSelect refuses (undefined) rather than silently picking among unverifiable-cost candidates", () => {
+  const raw = readFileSync(path.join(__dirname, "fixtures-real-opencode-models.txt"), "utf8")
+  const records = parseModels(raw)
+  assert.equal(autoSelect(records, new Set()), undefined)
+})
+
+test("regression: autoSelect still works normally when real metadata IS present (the no-metadata fail-safe must not over-trigger)", () => {
+  const withMetadata = [
+    { provider: "deepseek", model: "deepseek-v4-pro", fullId: "deepseek/deepseek-v4-pro", meta: { cost: { input: 0.55, output: 2.19 } } },
+    { provider: "zhipuai", model: "glm-5.2", fullId: "zhipuai/glm-5.2", meta: { cost: { input: 0, output: 0 } } },
+  ]
+  const selected = autoSelect(withMetadata, new Set())
+  assert.equal(selected?.fullId, "zhipuai/glm-5.2")
+})
+
+test("isFree still treats a genuinely present, all-zero cost object as free even inside an otherwise metadata-sparse dataset", () => {
+  const mixed = [
+    { provider: "a", model: "x", fullId: "a/x", meta: {} },
+    { provider: "b", model: "y", fullId: "b/y", meta: { cost: { input: 0, output: 0 } } },
+  ]
+  // hasAnyMetadata is true here (b/y has real metadata) -- autoSelect must
+  // NOT refuse just because one other record in the set has none.
+  assert.notEqual(autoSelect(mixed, new Set()), undefined)
 })

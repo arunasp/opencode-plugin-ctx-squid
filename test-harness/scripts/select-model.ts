@@ -65,9 +65,18 @@ export function parseModels(raw: string): ModelRecord[] {
       let depth = 0
       let started = false
       while (i < lines.length) {
-        jsonLines.push(lines[i])
-        depth += (lines[i].match(/{/g) ?? []).length - (lines[i].match(/}/g) ?? []).length
-        if (lines[i].includes("{")) started = true
+        const next = lines[i]
+        const nextTrimmed = next.trim()
+        // No metadata block for this record at all — the next line is
+        // already another provider/model line. Real opencode output
+        // isn't guaranteed to include a JSON block per model (confirmed:
+        // a real `opencode models` capture, 634 records, had none at
+        // all) — the original assumption that one always follows was
+        // wrong, not just occasionally absent.
+        if (!started && nextTrimmed.includes("/") && !nextTrimmed.startsWith("{")) break
+        jsonLines.push(next)
+        depth += (next.match(/{/g) ?? []).length - (next.match(/}/g) ?? []).length
+        if (next.includes("{")) started = true
         i += 1
         if (started && depth <= 0) break
       }
@@ -110,6 +119,18 @@ export function freeCandidates(records: ModelRecord[], excludeIds: Set<string>):
 // one; --list-json deliberately does NOT apply this exclusion, same as
 // the Python original — a human looking at the output can decide.
 export function autoSelect(records: ModelRecord[], excludeIds: Set<string>): ModelRecord | undefined {
+  // Fail-safe, confirmed necessary against real data: a real
+  // `opencode models` capture (634 records) had ZERO cost metadata at
+  // all — no per-model JSON block, unlike what parseModels() originally
+  // assumed always followed each line. isFree() defaults absent-cost to
+  // "free", so with no metadata anywhere, every record trivially passes
+  // as free and the cost-safety exclusion this function exists for does
+  // nothing — auto-select could silently land on a genuinely expensive
+  // paid model. If nothing in the whole dataset carries any metadata,
+  // cost can't be verified at all; refuse rather than pretend it's safe.
+  const hasAnyMetadata = records.some((r) => Object.keys(r.meta).length > 0)
+  if (records.length > 0 && !hasAnyMetadata) return undefined
+
   const candidates = freeCandidates(records, excludeIds).filter((r) => r.provider !== "opencode")
   if (candidates.length === 0) return undefined
 
@@ -192,6 +213,16 @@ function main(): number {
 
   const selected = autoSelect(records, excludeIds)
   if (!selected) {
+    const hasAnyMetadata = records.some((r) => Object.keys(r.meta).length > 0)
+    if (!hasAnyMetadata) {
+      console.error(
+        "ERROR: 'opencode models' returned no cost metadata for any of " +
+          `${records.length} model(s) -- cost can't be verified, so auto-select refuses ` +
+          "to guess at which are free. Use --model provider/id to pick one explicitly, " +
+          "or --list-json to see everything and decide by hand.",
+      )
+      return 1
+    }
     console.error("ERROR: no free, non-excluded candidate selected via auto-select.")
     console.error(`Total models seen: ${records.length}. Excluded: ${[...excludeIds].sort().join(", ")}`)
     return 1
