@@ -259,6 +259,29 @@ Modeled directly on Squid's own defaults, not invented fresh:
   deliberately conservative starting point, meant to be raised once real
   usage data justifies it. Applies to the physical layer (see below), not
   per-session.
+
+  In tokens, using this repo's own `chars/4` estimate (the same
+  heuristic `lib/estimate.ts`'s `estimateTokens` uses, so this is
+  consistent with everything else here, not a separately-invented
+  number — real tokenizers vary, this is an approximation):
+
+  | Cap | Bytes | ~Tokens | ~× a 128K context window |
+  |---|---|---|---|
+  | 100 MB (default) | 104,857,600 | ~26.2M | ~205× |
+  | 1 GB | 1,073,741,824 | ~268.4M | ~2,097× |
+  | 10 GB | 10,737,418,240 | ~2.68B | ~20,972× |
+
+  Important distinction, easy to misread: this is **stored content
+  capacity** (the physical layer's total on-disk footprint across every
+  session on this server), not context sent per API call — those are
+  wildly different numbers by design. A 100 MB cap doesn't mean any
+  single request could be 26M tokens; it means the cold store can hold
+  roughly that much *recoverable history* across everything ctx-squid
+  has cold-stored, in aggregate, before LRU eviction starts reclaiming
+  space — while `compressTriggerRatio`/`compressRecentTurns` (see
+  "Compression" above) govern what actually gets sent to the model per
+  call, an entirely separate, much smaller budget gated on the model's
+  real `limit.context`.
 - **Eviction**: LRU by last-access time, orphan-first (`refCount === 0`
   content evicted before anything still pointed at). Squid's own default
   policy is plain LRU; GDSF/LFUDA-style frequency-aware alternatives were
@@ -391,6 +414,14 @@ path where compaction could reach it. Concretely:
   `tool.execute.before` throw now inlines the full previous result
   directly in the error message, rather than pointing at a separate
   `ctx_recall` call the model has to choose to make correctly.
+
+## Credits
+
+Several designs and algorithms in this repo were adapted from other
+open-source projects rather than invented here — see `CREDITS.md` for
+the full list: what was taken from where, under what license (one of
+them is AGPL, which matters — no code from it was copied, only the
+idea), and a pointer to the specific file each applies to.
 
 ## License
 
